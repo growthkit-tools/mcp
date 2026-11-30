@@ -231,8 +231,12 @@ fi
 
 # ── Die Instanz ──────────────────────────────────────────────────────────────
 # `--persist-to` in das Wegwerf-Verzeichnis: das Registrierungs-Limit (Abschnitt
-# J) zaehlt im KV, und der Standardort .wrangler/state ueberlebt den Lauf. Ohne
-# frisches KV waere der zweite Lauf binnen einer Stunde anders als der erste.
+# J) zaehlt im lokalen Zustand von miniflare, und der Standardort
+# .wrangler/state ueberlebt den Lauf. Ohne frischen Zustand haenge der zweite
+# Lauf vom ersten ab.
+# GK_SHIM_SECRET: Abschnitt J holt sich damit eigene Rate-Limit-Schluessel
+# ueber X-Gk-Client-IP (clientIdentity in index.js).
+SHIM_SECRET="shim-attrappe-oauth-transport"
 ( cd "$REPO_ROOT" && npx --no-install wrangler dev \
     --port "$DEV_PORT" --ip 127.0.0.1 --show-interactive-dev-session false \
     --persist-to "$FIX/state" \
@@ -240,6 +244,7 @@ fi
     --var "SUPABASE_SECRET_KEY:sb_secret_attrappe" \
     --var "N8N_AUTH_TOKEN:attrappe" \
     --var "MCP_TO_EDGE_SECRET:attrappe" \
+    --var "GK_SHIM_SECRET:$SHIM_SECRET" \
     --var "PIXEL_SALT:attrappe" \
     > "$FIX/wrangler.log" 2>&1 ) &
 DEV_PID=$!
@@ -466,8 +471,10 @@ AB="$FIX/antwort.body"; AH="$FIX/antwort.hdr"
 auth_get(){ curl -s -m 20 -o "$AB" -D "$AH" -w '%{http_code}' -H "accept-language: ${2:-en}" "$BASE/authorize?$1"; }
 auth_post(){ curl -s -m 20 -o "$AB" -D "$AH" -w '%{http_code}' -X POST "$BASE/authorize" \
   -H 'content-type: application/x-www-form-urlencoded' --data-binary "$1"; }
-registrieren(){ curl -s -m 20 -o "$AB" -D "$AH" -w '%{http_code}' -X POST "$BASE/register" \
-  -H 'content-type: application/json' --data-binary "$1"; }
+registrieren(){ # json [weitere curl-Argumente, z. B. -H ...]
+  local b="$1"; shift
+  curl -s -m 20 -o "$AB" -D "$AH" -w '%{http_code}' -X POST "$BASE/register" \
+    -H 'content-type: application/json' "$@" --data-binary "$b"; }
 location(){ grep -i '^location:' "$AH" | head -1 | tr -d '\r' | sed 's/^[^:]*: *//'; }
 grund(){ grep -i '^x-gk-oauth-error:' "$AH" | head -1 | tr -d '\r' | sed 's/^[^:]*: *//'; }
 formulare(){ grep -c '<form' "$AB"; }
@@ -647,7 +654,7 @@ grep -q 'refresh client_missing' "$FIX/wrangler.log" \
 # ═════════════════════════════════════════════════════════════════════════════
 sec "I · /register — nur plausible Metadaten, ohne Insert bei Verstoss"
 
-REG_OK=0   # erfolgreiche Registrierungen im Lauf — Grundlage fuer J
+REG_OK=0   # erfolgreiche Registrierungen in I
 reg_abgelehnt(){ # fall json erwarteter-fehler
   local vor c; vor=$(client_inserts); c=$(registrieren "$2")
   if [ "$c" = 400 ] && [ "$(jq -r '.error' "$AB")" = "$3" ] && [ "$(client_inserts)" = "$vor" ]; then
@@ -691,24 +698,76 @@ N=$(jq -r 'select(.pfad == "/rest/v1/oauth_clients" and .methode == "POST") | .b
   || ko "G1l gespeicherter client_name: ${#N} Zeichen, Steuerzeichen $(printf '%s' "$N" | grep -c '[[:cntrl:]]')"
 
 # ═════════════════════════════════════════════════════════════════════════════
-sec "J · /register — 20 Registrierungen pro Stunde und IP"
+sec "J · /register — 5 Registrierungen pro Minute und Client"
 
-# Gezaehlt werden ANGENOMMENE Registrierungen: die abgelehnten aus I kommen vor
-# dem Zaehler und schreiben nichts, auch nicht ins KV. Deshalb steht die Grenze
-# nach genau 20 Annahmen im ganzen Lauf, nicht nach 20 Anfragen.
-ERSTE_429=""
-for i in $(seq 1 25); do
-  vor=$(client_inserts)
-  c=$(registrieren '{"redirect_uris":["https://limit.invalid/cb"],"token_endpoint_auth_method":"none"}')
-  if [ "$c" = 429 ]; then
-    ERSTE_429="$REG_OK"; [ "$(client_inserts)" = "$vor" ] || ERSTE_429="$ERSTE_429+insert"
-    break
-  fi
-  [ "${c:0:1}" = 2 ] && REG_OK=$((REG_OK + 1))
-done
-[ "$ERSTE_429" = 20 ] \
-  && ok "G2 die 21. Registrierung im Lauf wird mit 429 abgelehnt, ohne Insert" \
-  || ko "G2 erste 429 nach '${ERSTE_429:-keiner}' angenommenen Registrierungen (erwartet 20, ohne Insert)"
+# Seit SPEC-demo-ratelimit-ohne-kv (30.11.2026) zaehlt das Rate-Limiting-Binding
+# REGISTER_RL_LIMITER statt KV: 5 pro 60 s. period kennt nur 10 oder 60, das
+# fruehere 20/Stunde ist nicht abbildbar — die neue Grenze ist entschieden, nicht
+# an den Test angepasst.
+#
+# Gezaehlt werden weiter nur ANGENOMMENE Registrierungen: die abgelehnten aus I
+# kommen vor dem Zaehler.
+#
+# ⚠️ DAS FENSTER IST AN DER WANDUHR AUSGERICHTET (miniflare: epoch =
+# floor(now / 60 s)). Eine Fenstergrenze zwischen I und J setzte den Zaehler von
+# 127.0.0.1 zurueck, und "erwartet 5" waere flaky. Deshalb zaehlt J auf EIGENEN
+# Schluesseln, ueber X-Gk-Client-IP mit gueltigem X-Gk-Shim-Secret — damit ist
+# clientIdentity zugleich in workerd geprueft, mit dem echten
+# crypto.subtle.timingSafeEqual. Nur G4 benutzt den direkten Schluessel, und
+# dort zaehlt der Test selbst bis zur Grenze, statt sie vorauszusetzen.
+REG_BODY='{"redirect_uris":["https://limit.invalid/cb"],"token_endpoint_auth_method":"none"}'
+MIT_SECRET=(-H "X-Gk-Shim-Secret: $SHIM_SECRET")
+# Angenommene bis zur ersten 429. Ausgabe "<n>", "<n>+insert" (429 MIT Insert)
+# oder "" (keine 429 in zehn Versuchen).
+bis_429(){
+  local n=0 vor c i
+  for i in $(seq 1 10); do
+    vor=$(client_inserts); c=$(registrieren "$REG_BODY" "$@")
+    if [ "$c" = 429 ]; then
+      if [ "$(client_inserts)" = "$vor" ]; then echo "$n"; else echo "$n+insert"; fi
+      return
+    fi
+    [ "${c:0:1}" = 2 ] && n=$((n + 1))
+  done
+  echo ""
+}
+
+# Alles in J muss in EIN Fenster passen (~20 Anfragen, wenige Sekunden).
+SEK=$(( $(date +%s) % 60 )); [ "$SEK" -gt 40 ] && sleep $(( 61 - SEK ))
+J_FENSTER=$(( $(date +%s) / 60 ))
+
+ERG=$(bis_429 "${MIT_SECRET[@]}" -H "X-Gk-Client-IP: 198.51.100.1")
+[ "$ERG" = 5 ] \
+  && ok "G2 eigener Schluessel (198.51.100.1): 5 angenommen, die 6. mit 429 abgelehnt, ohne Insert" \
+  || ko "G2 erste 429 nach '${ERG:-keiner}' angenommenen Registrierungen (erwartet 5, ohne Insert)"
+
+C=$(registrieren "$REG_BODY" "${MIT_SECRET[@]}" -H "X-Gk-Client-IP: 198.51.100.2")
+[ "${C:0:1}" = 2 ] \
+  && ok "G3 zweiter Schluessel (198.51.100.2) hat einen eigenen Bucket: HTTP $C" \
+  || ko "G3 zweiter Schluessel abgelehnt: HTTP $C — teilen sich die Clients einen Bucket?"
+
+# Gefaelschter Header ohne gueltiges Secret wird ignoriert: es zaehlt der
+# direkte Schluessel. Den erst ausschoepfen, dann pruefen.
+ERG=$(bis_429)
+if [ -z "$ERG" ] || [ "${ERG%+insert}" != "$ERG" ]; then
+  ko "G4 direkter Schluessel nicht ausschoepfbar ('${ERG:-keine 429}') — G4/G5 haetten nichts gemessen"
+else
+  C_OHNE=$(registrieren "$REG_BODY" -H "X-Gk-Client-IP: 198.51.100.3")
+  C_FALSCH=$(registrieren "$REG_BODY" -H "X-Gk-Shim-Secret: falsch" -H "X-Gk-Client-IP: 198.51.100.3")
+  { [ "$C_OHNE" = 429 ] && [ "$C_FALSCH" = 429 ]; } \
+    && ok "G4 X-Gk-Client-IP ohne bzw. mit falschem Secret ignoriert: beide 429 auf dem erschoepften direkten Schluessel" \
+    || ko "G4 gefaelschter X-Gk-Client-IP wirkt: ohne Secret HTTP $C_OHNE, falsches Secret HTTP $C_FALSCH (erwartet beide 429)"
+  # Gegenprobe: derselbe Header MIT Secret ist frisch. Ohne sie waere G4 auch
+  # gruen, wenn der Header nie gelesen wuerde.
+  C=$(registrieren "$REG_BODY" "${MIT_SECRET[@]}" -H "X-Gk-Client-IP: 198.51.100.3")
+  [ "${C:0:1}" = 2 ] \
+    && ok "G5 derselbe Header mit gueltigem Secret: eigener Bucket, HTTP $C" \
+    || ko "G5 198.51.100.3 mit Secret abgelehnt: HTTP $C — dann belegt G4 nichts"
+fi
+
+[ "$(( $(date +%s) / 60 ))" = "$J_FENSTER" ] \
+  && ok "G6 J lief in einem Rate-Limit-Fenster" \
+  || ko "G6 J hat eine Fenstergrenze ueberschritten — G2–G5 sind ungueltig, nicht gruen"
 
 # ═════════════════════════════════════════════════════════════════════════════
 sec "E · Selbstpruefung der Tabelle"

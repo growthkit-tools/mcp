@@ -9,7 +9,7 @@
 // is tools.
 
 import { DEMO_ALLOWLIST, DEMO_BLOCKED_MESSAGE } from "./allowlist.js";
-import { callUpstream, UpstreamAuthError } from "./upstream.js";
+import { callUpstream, UpstreamAuthError, type UpstreamContext } from "./upstream.js";
 
 export const SHIM_NAME = "growthkit-directory-shim";
 export const SHIM_VERSION = "0.2.0";
@@ -42,9 +42,12 @@ function safeMessage(e: unknown, fallback: string): string {
 }
 
 /** tools/list through the shim: upstream list, demo path curated + suffixed. */
-export async function listToolsProxied(gkToken: string | null): Promise<{ tools: any[] }> {
+export async function listToolsProxied(
+  gkToken: string | null,
+  ctx?: UpstreamContext
+): Promise<{ tools: any[] }> {
   try {
-    const result = await callUpstream("tools/list", {}, gkToken);
+    const result = await callUpstream("tools/list", {}, gkToken, ctx);
     let tools = Array.isArray(result?.tools) ? result.tools : [];
     if (gkToken === null) {
       // Upstream already filters is_demo sessions to its DEMO_TOOLS —
@@ -64,7 +67,8 @@ export async function listToolsProxied(gkToken: string | null): Promise<{ tools:
 export async function callToolProxied(
   gkToken: string | null,
   name: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  ctx?: UpstreamContext
 ): Promise<any> {
   if (gkToken === null && !DEMO_ALLOWLIST.has(name)) {
     return errorResult(DEMO_BLOCKED_MESSAGE);
@@ -73,7 +77,7 @@ export async function callToolProxied(
   try {
     // Verbatim passthrough — content, structuredContent, isError, _meta and
     // the Worker's demo CTA text blocks all flow through untouched.
-    return await callUpstream("tools/call", { name, arguments: args }, gkToken);
+    return await callUpstream("tools/call", { name, arguments: args }, gkToken, ctx);
   } catch (e) {
     if (e instanceof UpstreamAuthError) {
       return errorResult(

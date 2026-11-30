@@ -1,6 +1,8 @@
 # Cloudflare Worker config for the directory shim's URL-deploy surface.
-# Stateless proxy — no Durable Objects, no KV; all state (token cache,
-# demo throttle) is in-memory per isolate, upstream limits are the backstop.
+# Stateless proxy — no Durable Objects, no KV. The token cache is in-memory
+# per isolate; the demo throttle is the DEMO_SHIM_RL Rate Limiting binding
+# below, upstream limits are the backstop.
+# Secret (not in this file): GK_SHIM_SECRET, same value as in growthkit-mcp.
 name = "growthkit-mcp-demo"
 main = "src/worker.ts"
 compatibility_date = "2026-06-01"
@@ -11,3 +13,16 @@ compatibility_flags = ["nodejs_compat"]
 # Upstream override for local testing only, e.g.:
 #   npx wrangler dev --var GK_UPSTREAM_URL:http://localhost:8787
 # Production default is https://mcp.growthkit.tools (hardcoded fallback).
+
+# Demo throttle per client IP (SPEC-demo-ratelimit-ohne-kv). Counts per
+# Cloudflare location, not globally; period allows only 10 or 60.
+# namespace_id is account-wide — 2002/2003 belong to growthkit-mcp
+# (../wrangler.toml); the same ID in two Workers would share one counter.
+[[ratelimits]]
+name = "DEMO_SHIM_RL"
+namespace_id = "2001"
+simple = { limit = 10, period = 60 }
+
+[observability]
+enabled = true
+head_sampling_rate = 1

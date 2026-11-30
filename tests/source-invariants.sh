@@ -620,6 +620,69 @@ EOF
   fi
 fi
 
+# --- Demo-Rate-Limit · kein KV, IP nur mit Secret, namespace_id eindeutig ----
+# SPEC-demo-ratelimit-ohne-kv (30.11.2026). Das KV DEMO_RL hat am 29.11. das
+# Free-Tier-Limit gerissen; die Zaehler laufen jetzt ueber Rate-Limiting-
+# Bindings. Drei Dinge brechen dabei STILL und gehoeren deshalb hierher:
+#   * ein zurueckkehrender KV-Zugriff — alle Pfade sind fail-open, ein volles
+#     KV faellt also nicht als Fehler auf, sondern als Demo ohne Limit;
+#   * X-Gk-Client-IP ausserhalb von clientIdentity gelesen — dann waere der
+#     Header ohne Secret-Pruefung wirksam und jeder Client holte sich per Header
+#     einen frischen Bucket;
+#   * eine namespace_id doppelt vergeben — dann teilen sich zwei Limiter
+#     stumm EINEN Zaehler (account-weit, auch ueber Worker hinweg).
+WR_MCP="$REPO_ROOT/wrangler.toml"
+WR_DEMO="$REPO_ROOT/mcp-directory-shim/wrangler.toml"
+
+if [ ! -f "$WR_MCP" ] || [ ! -f "$WR_DEMO" ]; then
+  # §18a c: fehlende Quelle ist ein Befund, kein leerer Vergleich.
+  ko "wrangler.toml fehlt ($WR_MCP oder $WR_DEMO) — Rate-Limit-Invarianten nicht pruefbar"
+else
+  KV_CFG=$(grep -nE '^[[:space:]]*binding[[:space:]]*=[[:space:]]*"DEMO_RL"' "$WR_MCP" || true)
+  KV_SRC=$(grep -nE 'env\.DEMO_RL\b[^_]' "$SRC" || true)
+  if [ -z "$KV_CFG" ] && [ -z "$KV_SRC" ]; then
+    ok "Kein KV-Binding DEMO_RL in wrangler.toml, kein env.DEMO_RL-Zugriff in index.js"
+  else
+    ko "KV DEMO_RL ist zurueck — Config: '${KV_CFG:-}' Quelle: '$(printf '%s' "$KV_SRC" | head -3 | tr '\n' ' ')'"
+  fi
+
+  # Lesestellen des Headers, case-insensitiv (Headers.get ist es auch).
+  XIP_ALL=$(grep -niE 'headers\.get\([[:space:]]*["'"'"']x-gk-client-ip["'"'"']' "$SRC" | cut -d: -f1)
+  XIP_N=$(printf '%s\n' "$XIP_ALL" | grep -c . || true)
+  # Zeilenbereich von clientIdentity: Kopf bis zur ersten schliessenden Klammer
+  # in Spalte 0 danach.
+  CI_RANGE=$(awk '/^async function clientIdentity\(/{s=NR} s && NR>s && /^}/{print s" "NR; exit}' "$SRC")
+  if [ -z "$CI_RANGE" ]; then
+    ko "clientIdentity in index.js nicht gefunden — umbenannt? Die Header-Pruefung haette keinen Bezugspunkt (§18a c)"
+  elif [ "${XIP_N:-0}" -eq 0 ]; then
+    ko "X-Gk-Client-IP wird in index.js nirgends gelesen — der Shim-Pfad waere tot, und diese Pruefung liefe leer-wahr (§18a a)"
+  else
+    read -r CI_S CI_E <<<"$CI_RANGE"
+    AUSSEN=$(printf '%s\n' "$XIP_ALL" | awk -v s="$CI_S" -v e="$CI_E" 'NF && ($1<s || $1>e)' | tr '\n' ' ')
+    if [ -z "$AUSSEN" ]; then
+      ok "X-Gk-Client-IP wird nur in clientIdentity gelesen ($XIP_N Stelle(n), Zeilen $CI_S–$CI_E)"
+    else
+      ko "X-Gk-Client-IP wird ausserhalb von clientIdentity gelesen (Zeile(n) $AUSSEN) — dort ohne Secret-Pruefung, also spoofbar"
+    fi
+  fi
+
+  # namespace_id: Soll-Anzahl unabhaengig aus den [[ratelimits]]-Koepfen
+  # (§18a k), nicht aus derselben Suche, die die IDs liefert.
+  RL_BLOCKS=$(cat "$WR_MCP" "$WR_DEMO" | grep -cE '^[[:space:]]*\[\[ratelimits\]\]' || true)
+  NS_IDS=$(cat "$WR_MCP" "$WR_DEMO" | sed -n 's/^[[:space:]]*namespace_id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p')
+  NS_N=$(printf '%s\n' "$NS_IDS" | grep -c . || true)
+  NS_DUP=$(printf '%s\n' "$NS_IDS" | grep . | sort | uniq -d | tr '\n' ' ')
+  if [ "${RL_BLOCKS:-0}" -eq 0 ]; then
+    ko "Kein [[ratelimits]]-Block in den wrangler.toml — die Eindeutigkeitspruefung liefe leer-wahr (§18a a)"
+  elif [ "$NS_N" -ne "$RL_BLOCKS" ]; then
+    ko "$RL_BLOCKS [[ratelimits]]-Bloecke, aber $NS_N namespace_id gelesen — Format geaendert? (§18a k)"
+  elif [ -n "$NS_DUP" ]; then
+    ko "namespace_id doppelt vergeben: $NS_DUP— diese Limiter teilen sich einen Zaehler"
+  else
+    ok "namespace_id eindeutig ueber beide Worker ($NS_N Bindings: $(printf '%s\n' "$NS_IDS" | tr '\n' ' '))"
+  fi
+fi
+
 # --- Ungedeckte Assertions · Schuldschein ------------------------------------
 # WAS DAS IST. Eine Assertion ohne roten Lauf gilt als nicht verifiziert (§18a).
 # Nicht jede Assertion in diesem Repo hat einen — die Erhebung vom 30.08.2026 hat

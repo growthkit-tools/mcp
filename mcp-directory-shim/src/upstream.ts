@@ -173,17 +173,41 @@ export async function invalidateToken(gkToken: string | null): Promise<void> {
   tokenCache.delete(await cacheKey(gkToken));
 }
 
+/**
+ * Per-request context from the Worker entry (src/worker.ts). The Node and stdio
+ * entries pass none. Upstream sees this shim's Cloudflare egress IP as
+ * CF-Connecting-IP, so all demo users would share one rate-limit bucket there;
+ * the original client IP travels as X-Gk-Client-IP, and upstream trusts it only
+ * together with a matching X-Gk-Shim-Secret (GK_SHIM_SECRET, set in both Workers).
+ * Per call, not per token: the demo access token is shared by all demo users.
+ */
+export interface UpstreamContext {
+  clientIp?: string;
+  shimSecret?: string;
+}
+
 /** One JSON-RPC call against the upstream MCP endpoint. Returns the raw `result`. */
-export async function upstreamRpc(method: string, params: unknown, accessToken: string): Promise<any> {
+export async function upstreamRpc(
+  method: string,
+  params: unknown,
+  accessToken: string,
+  ctx?: UpstreamContext
+): Promise<any> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    Authorization: `Bearer ${accessToken}`,
+  };
+  // Both or neither: an IP without the secret would be ignored upstream anyway.
+  if (ctx?.clientIp && ctx.shimSecret) {
+    headers["X-Gk-Client-IP"] = ctx.clientIp;
+    headers["X-Gk-Shim-Secret"] = ctx.shimSecret;
+  }
   let res: Response;
   try {
     res = await fetch(`${upstreamBase}/`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: `Bearer ${accessToken}`,
-      },
+      headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
   } catch {
@@ -203,14 +227,19 @@ export async function upstreamRpc(method: string, params: unknown, accessToken: 
  * Resolve a token and run one RPC; on a 401 (expired/revoked access token)
  * re-mint once and retry, then give up cleanly.
  */
-export async function callUpstream(method: string, params: unknown, gkToken: string | null): Promise<any> {
+export async function callUpstream(
+  method: string,
+  params: unknown,
+  gkToken: string | null,
+  ctx?: UpstreamContext
+): Promise<any> {
   const accessToken = await resolveAccessToken(gkToken);
   try {
-    return await upstreamRpc(method, params, accessToken);
+    return await upstreamRpc(method, params, accessToken, ctx);
   } catch (e) {
     if (!(e instanceof UpstreamAuthError)) throw e;
     await invalidateToken(gkToken);
     const fresh = await resolveAccessToken(gkToken);
-    return upstreamRpc(method, params, fresh);
+    return upstreamRpc(method, params, fresh, ctx);
   }
 }

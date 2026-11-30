@@ -468,44 +468,66 @@ function bereinigeClientName(n) {
   return zeichen.slice(0, 100).join("");
 }
 
-// Registrierungen pro IP und Stunde, im selben KV wie das Demo-Limit.
-// Fail-open wie dort: fehlt KV oder wirft es, laeuft die Registrierung.
-// Gezaehlt wird erst NACH der Metadaten-Pruefung — abgelehnte Anfragen
-// schreiben nichts, auch nicht ins KV.
-const REGISTER_RL_LIMIT = 20;
-async function registrierungErlaubt(env, request) {
-  if (!env.DEMO_RL) return true;
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const key = `reg:${ip}:${Math.floor(Date.now() / 3600000)}`;
+// ── Client-Identitaet fuer die Rate-Limits ────────────────────────────
+// Der Demo-Shim (growthkit-mcp-demo) ruft diesen Worker per fetch() auf; hier
+// kommt als CF-Connecting-IP dann immer die Cloudflare-Egress-IP an, und alle
+// Shim-Nutzer teilten sich einen Bucket. Der Shim reicht deshalb die echte IP
+// als X-Gk-Client-IP durch — vertraut wird ihr NUR mit gueltigem
+// X-Gk-Shim-Secret. Ohne gesetztes env.GK_SHIM_SECRET oder bei falschem
+// Secret wird der Header ignoriert (sonst koennte jeder Client sich per
+// Header einen frischen Bucket verschaffen).
+async function shimSecretGueltig(env, request) {
+  const erwartet = env.GK_SHIM_SECRET;
+  const gesendet = request.headers.get("X-Gk-Shim-Secret");
+  if (!erwartet || !gesendet) return false;
+  // Konstantzeitig: beide Seiten erst hashen, damit die Laengen gleich sind
+  // (timingSafeEqual wirft bei ungleicher Laenge).
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(erwartet)),
+    crypto.subtle.digest("SHA-256", enc.encode(gesendet)),
+  ]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+async function clientIdentity(request, env) {
+  const direkt = request.headers.get("CF-Connecting-IP") || "unknown";
+  const weitergereicht = request.headers.get("X-Gk-Client-IP");
+  if (!weitergereicht) return direkt;
   try {
-    const cur = parseInt((await env.DEMO_RL.get(key)) || "0", 10);
-    if (cur >= REGISTER_RL_LIMIT) return false;
-    await env.DEMO_RL.put(key, String(cur + 1), { expirationTtl: 7200 });
-    return true;
+    return (await shimSecretGueltig(env, request)) ? weitergereicht.trim().slice(0, 64) : direkt;
+  } catch {
+    return direkt;
+  }
+}
+
+// Registrierungen pro Client-Identitaet: 5 pro Minute (Rate-Limiting-Binding;
+// period kennt nur 10 oder 60 s, das fruehere 20/Stunde ist nicht abbildbar).
+// Fail-open: fehlt das Binding oder wirft es, laeuft die Registrierung.
+// Gezaehlt wird erst NACH der Metadaten-Pruefung — abgelehnte Anfragen
+// zaehlen nicht.
+async function registrierungErlaubt(env, request) {
+  if (!env.REGISTER_RL_LIMITER) return true;
+  try {
+    const { success } = await env.REGISTER_RL_LIMITER.limit({ key: await clientIdentity(request, env) });
+    return success;
   } catch (e) {
-    console.error("register rate-limit KV error (failing open):", e);
+    console.error("register rate-limit binding error (failing open):", e);
     return true;
   }
 }
 
-// ── Demo-Rate-Limit (Cloudflare KV, per IP, per Minute) ────────────────
-// Nur für Demo-Sessions. Fail-OPEN: KV fehlt/fehlerhaft → Demo läuft weiter
-// (lieber unbeschränkt als kaputt). 30 Calls/min/IP ist großzügig; Kosten-
-// treiber ist nur das searchMemory-Embedding (Cent-Bruchteile).
-const DEMO_RL_LIMIT = 30;            // Calls pro Minute pro IP
-const DEMO_RL_TTL_SECONDS = 120;     // Key-Selbstreinigung
+// ── Demo-Rate-Limit (Rate-Limiting-Binding, per Client, 30/min) ─────────
+// Nur für Demo-Sessions. Limit und Periode stehen in wrangler.toml
+// (DEMO_RL_LIMITER). Fail-OPEN: Binding fehlt/fehlerhaft → Demo läuft weiter
+// (lieber unbeschränkt als kaputt). Kostentreiber ist nur das
+// searchMemory-Embedding (Cent-Bruchteile).
 async function checkDemoRateLimit(env, request) {
-  if (!env.DEMO_RL) return { allowed: true }; // KV nicht gebunden → fail open
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  const minute = Math.floor(Date.now() / 60000);
-  const key = `demo:${ip}:${minute}`;
+  if (!env.DEMO_RL_LIMITER) return { allowed: true }; // Binding fehlt → fail open
   try {
-    const cur = parseInt((await env.DEMO_RL.get(key)) || "0", 10);
-    if (cur >= DEMO_RL_LIMIT) return { allowed: false };
-    await env.DEMO_RL.put(key, String(cur + 1), { expirationTtl: DEMO_RL_TTL_SECONDS });
-    return { allowed: true };
+    const { success } = await env.DEMO_RL_LIMITER.limit({ key: await clientIdentity(request, env) });
+    return { allowed: success };
   } catch (e) {
-    console.error("demo rate-limit KV error (failing open):", e);
+    console.error("demo rate-limit binding error (failing open):", e);
     return { allowed: true };
   }
 }
@@ -792,19 +814,31 @@ z"/>
 </svg>`;
 
 // ── Demo-CTA in Tool-Responses (sanft, rotierend, kein Hard-Block) ─────
-// Nutzt das bestehende DEMO_RL-KV (separater Key-Prefix demo:calls:<token>).
+// Zaehler pro Access-Token im Speicher des Isolates (1 h TTL). Ungenau ueber
+// Isolates hinweg — fuer die CTA-Taktung egal, und es kostet keine KV-Writes.
 // Skip die ersten 2 Calls, danach jeder 3. → eine kontextabhängige Pricing-Zeile.
 const DEMO_CTA_SKIP = 2;
 const DEMO_CTA_EVERY = 3;
+const DEMO_CTA_TTL_MS = 3600 * 1000;
+const DEMO_CTA_SWEEP_THRESHOLD = 5000;
+const demoCtaCounts = new Map(); // accessToken → { count, expires }
 const DEMO_MEMORY_TOOLS = new Set(["searchMemory","listMemories","countMemories","getChapterOverview","getHistory"]);
 const DEMO_PIPELINE_TOOLS = new Set(["listTasks","getOpenTasks","listCampaigns","getCampaign","getCampaignLeadFields","listCampaignLeads"]);
-async function maybeDemoCta(env, accessToken, toolName, client, lang) {
-  if (!env.DEMO_RL || !accessToken) return null;
-  let count = 0;
-  try {
-    count = parseInt((await env.DEMO_RL.get(`demo:calls:${accessToken}`)) || "0", 10) + 1;
-    await env.DEMO_RL.put(`demo:calls:${accessToken}`, String(count), { expirationTtl: 3600 });
-  } catch { return null; }
+function maybeDemoCta(accessToken, toolName, client, lang) {
+  if (!accessToken) return null;
+  const now = Date.now();
+  // Inline-Sweep, damit die Map nicht unbegrenzt waechst.
+  if (demoCtaCounts.size > DEMO_CTA_SWEEP_THRESHOLD) {
+    for (const [k, v] of demoCtaCounts) if (v.expires <= now) demoCtaCounts.delete(k);
+  }
+  let entry = demoCtaCounts.get(accessToken);
+  if (!entry || entry.expires <= now) {
+    entry = { count: 0, expires: now + DEMO_CTA_TTL_MS };
+    demoCtaCounts.set(accessToken, entry);
+  }
+  entry.count += 1;
+  entry.expires = now + DEMO_CTA_TTL_MS; // gleitend, wie das fruehere KV-put mit expirationTtl
+  const count = entry.count;
   if (count <= DEMO_CTA_SKIP || count % DEMO_CTA_EVERY !== 0) return null;
   const url = `https://growthkit.tools/${lang || "en"}/pricing?utm_source=${encodeURIComponent(client || "other")}&utm_medium=mcp_demo&utm_campaign=tool_cta`;
   let msg;
@@ -3661,9 +3695,12 @@ export default {
           return json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "Permission denied: role " + userRole + " cannot use " + name }], isError: true } });
         }
 
-        // Demo-Rate-Limit (nur Demo-Sessions, IP-basiert, fail-open)
+        // Demo-Rate-Limit (nur Demo-Sessions, pro Client-Identitaet, fail-open)
         if (userRole === "demo") {
           const rl = await checkDemoRateLimit(env, request);
+          // Strukturiertes Log pro Demo-Call (Workers Logs). Bewusst ohne
+          // Token und ohne IP.
+          console.log(JSON.stringify({ evt: "demo_tool_call", tool: name, client: demoClient, ua: request.headers.get("user-agent"), rl_blocked: !rl.allowed }));
           if (!rl.allowed) {
             return json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "The GrowthKit demo is rate-limited to keep it available for everyone. Please wait a minute and try again — or see https://growthkit.tools/en/pricing to get your own unthrottled workspace." }], isError: true } });
           }
@@ -3707,7 +3744,7 @@ export default {
         // Demo-CTA: rotate a soft pricing line into the next successful tool
         // result (appended in json(); never on isError, never a hard block).
         if (isDemo) {
-          pendingDemoCta = await maybeDemoCta(env, token, name, demoClient, demoLang);
+          pendingDemoCta = maybeDemoCta(token, name, demoClient, demoLang);
         }
 
         // === getChapterOverview — multiple count calls ===
