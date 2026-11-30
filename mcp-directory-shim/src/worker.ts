@@ -14,7 +14,33 @@
 import { createMcpHandler } from "agents/mcp";
 import { looksLikeGkToken, SHIM_NAME, SHIM_VERSION } from "./core.js";
 import { buildServer } from "./proxy.js";
-import { DEMO_RATE_LIMIT_MESSAGE, demoRateLimitOk } from "./ratelimit.js";
+// Only the message — the in-memory limiter in ratelimit.ts stays the Node
+// entry's (src/http.ts). Here an isolate-local Map would count per isolate,
+// i.e. not at all; the Worker uses the DEMO_SHIM_RL binding instead.
+import { DEMO_RATE_LIMIT_MESSAGE } from "./ratelimit.js";
+
+/** Cloudflare Rate Limiting binding (wrangler.toml [[ratelimits]]). */
+interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
+interface Env {
+  DEMO_SHIM_RL?: RateLimitBinding;
+  /** Shared with growthkit-mcp; lets upstream trust X-Gk-Client-IP. */
+  GK_SHIM_SECRET?: string;
+}
+
+/** Fail-open like upstream: missing/broken binding → allow (upstream limit stays). */
+async function demoRateLimitOk(env: Env, key: string): Promise<boolean> {
+  if (!env.DEMO_SHIM_RL) return true;
+  try {
+    const { success } = await env.DEMO_SHIM_RL.limit({ key });
+    return success;
+  } catch (e) {
+    console.error("demo rate-limit binding error (failing open):", e instanceof Error ? e.message : e);
+    return true;
+  }
+}
 
 // Only for responses this entry writes itself (health, DELETE ack, throttle);
 // /mcp responses get equivalent CORS from the WorkerTransport defaults.
@@ -75,7 +101,7 @@ function clientKey(request: Request): string {
 }
 
 export default {
-  async fetch(request: Request, env: unknown, ctx: unknown): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: unknown): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -106,8 +132,8 @@ export default {
 
     // Per-client demo throttle on tool execution only (handshake/list stay
     // cheap). Peek at a clone — the transport reads the original body itself.
-    // In-memory per isolate here (weaker than the container's single process);
-    // the upstream KV limit stays the authoritative backstop.
+    // DEMO_SHIM_RL binding (10/min per client IP, per Cloudflare location);
+    // upstream's own limit (30/min per client) stays the backstop.
     if (gkToken === null) {
       let body: any = null;
       try {
@@ -115,7 +141,7 @@ export default {
       } catch {
         /* malformed JSON → let the transport answer with a parse error */
       }
-      if (body?.method === "tools/call" && !demoRateLimitOk(clientKey(request))) {
+      if (body?.method === "tools/call" && !(await demoRateLimitOk(env, clientKey(request)))) {
         return json(200, {
           jsonrpc: "2.0",
           id: body.id ?? null,
@@ -126,7 +152,10 @@ export default {
 
     // Fresh Server per request — createMcpHandler's stateless contract
     // (a connected server may not be reused across requests).
-    const handler = createMcpHandler(buildServer(gkToken), {
+    // Real client IP + shared secret travel upstream on every call, so
+    // growthkit-mcp rate-limits per user instead of per shim egress IP.
+    const upstreamCtx = { clientIp: clientKey(request), shimSecret: env.GK_SHIM_SECRET };
+    const handler = createMcpHandler(buildServer(gkToken, upstreamCtx), {
       route: "/mcp",
       enableJsonResponse: true, // plain JSON responses, no SSE stream
     });

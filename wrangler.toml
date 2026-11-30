@@ -6,6 +6,20 @@ compatibility_date = "2024-12-01"
 SUPABASE_URL = "https://didxfvswnrpgrysmoabx.supabase.co"
 LOG_LEVEL = "info"
 
-[[kv_namespaces]]
-binding = "DEMO_RL"
-id = "098e24b7a3544cbf805f899e0a597f7a"
+# Rate-Limiting-Bindings statt KV (SPEC-demo-ratelimit-ohne-kv). Zaehlen pro
+# Cloudflare-Standort, nicht global; period erlaubt nur 10 oder 60.
+# namespace_id ist account-weit: dieselbe ID in zwei Workern = EIN Zaehler.
+# 2001 vergibt growthkit-mcp-demo (mcp-directory-shim/wrangler.toml).
+[[ratelimits]]
+name = "DEMO_RL_LIMITER"
+namespace_id = "2002"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "REGISTER_RL_LIMITER"
+namespace_id = "2003"
+simple = { limit = 5, period = 60 }
+
+[observability]
+enabled = true
+head_sampling_rate = 1

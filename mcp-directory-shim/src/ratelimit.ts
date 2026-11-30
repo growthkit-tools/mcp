@@ -1,12 +1,15 @@
-// Tiny in-memory fixed-window rate limiter for the public demo path.
+// Tiny in-memory fixed-window rate limiter for the public demo path —
+// used by the Node/container entry (src/http.ts) ONLY. The Cloudflare Worker
+// entry (src/worker.ts) uses the DEMO_SHIM_RL Rate Limiting binding instead:
+// a Map there counts per isolate, which is no limit at all.
 //
-// Why it exists: the Worker's own demo rate limit is per SOURCE IP (30/min via
-// Cloudflare KV) — but all shim traffic egresses from the shim, so that upstream
-// limit becomes a shared budget for every demo user of the shim. This per-client
+// Why it exists: the Worker's own demo rate limit (30/min) keys on the source
+// IP — and all container traffic egresses from the container, so that upstream
+// limit becomes a shared budget for every demo user of it. This per-client
 // limiter keeps one noisy playground session from exhausting the shared budget.
 //
 // Runtime note: state is in-memory per process (no timers, cleanup is inline;
-// single container) — the upstream KV limit stays the authoritative backstop.
+// single container) — the upstream limit stays the authoritative backstop.
 
 const WINDOW_MS = 60_000;
 const LIMIT_PER_WINDOW = 10; // demo tool calls per client per minute

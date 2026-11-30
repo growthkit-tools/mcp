@@ -1136,8 +1136,9 @@ Vorher-Dump.
   - **`index.js` hat genau einen Export** (`export default {`); nichts auf Modulebene ist
     importierbar. Ein Test wäre zwangsläufig ein Integrationstest des fetch-Handlers, kein
     Unit-Test.
-  - **Er liefe gegen die echte Supabase.** Der Handler braucht `SUPABASE_URL`, `DEMO_RL`
-    (KV) und Secrets. KV kann `vitest-pool-workers` simulieren, Supabase nicht — die
+  - **Er liefe gegen die echte Supabase.** Der Handler braucht `SUPABASE_URL`, die
+    Rate-Limiting-Bindings und Secrets. Bindings kann `vitest-pool-workers` simulieren,
+    Supabase nicht — die
     Aufrufe gingen an die Produktionsinstanz, dasselbe Problem wie bei Preview-Versionen
     („Probes dürfen nur lesen"). **Wer das baut, löst zuerst das, nicht die Testdatei.**
 
