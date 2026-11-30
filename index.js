@@ -493,11 +493,24 @@ async function clientIdentity(request, env) {
   const direkt = request.headers.get("CF-Connecting-IP") || "unknown";
   const weitergereicht = request.headers.get("X-Gk-Client-IP");
   if (!weitergereicht) return direkt;
+  let gueltig;
   try {
-    return (await shimSecretGueltig(env, request)) ? weitergereicht.trim().slice(0, 64) : direkt;
-  } catch {
+    gueltig = await shimSecretGueltig(env, request);
+  } catch (e) {
+    // Nur die Meldung, kein Stack: der Fallback bleibt CF-Connecting-IP.
+    console.error(JSON.stringify({ evt: "client_identity_error", msg: String(e?.message ?? e) }));
     return direkt;
   }
+  if (gueltig) return weitergereicht.trim().slice(0, 64);
+  // Header gesendet, Secret passt nicht. Nur Booleans, keine Werte, keine
+  // IPs — so wird ein Secret-Unterschied zwischen Shim und mcp in den Workers
+  // Logs sichtbar, ohne etwas preiszugeben.
+  console.warn(JSON.stringify({
+    evt: "client_identity_rejected",
+    secret_present: Boolean(request.headers.get("X-Gk-Shim-Secret")),
+    secret_env_present: Boolean(env.GK_SHIM_SECRET),
+  }));
+  return direkt;
 }
 
 // Registrierungen pro Client-Identitaet: 5 pro Minute (Rate-Limiting-Binding;
