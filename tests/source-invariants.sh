@@ -669,6 +669,36 @@ else
     fi
   fi
 
+  # catch-Zweig von clientIdentity loggt. Der Zweig faellt still auf
+  # CF-Connecting-IP zurueck; ohne Log ist ein werfender Secret-Vergleich in
+  # den Workers Logs unsichtbar (Abnahme #63). Gezaehlt wird nur IM catch-
+  # Block — ein console-Aufruf anderswo in der Funktion (der rejected-Log)
+  # zaehlt nicht; Kommentarzeilen zaehlen nicht (§18a g).
+  if [ -n "$CI_RANGE" ]; then
+    read -r CI_S CI_E <<<"$CI_RANGE"
+    # je catch-Block: "Startzeile Endzeile Anzahl-console-Aufrufe"
+    CATCHES=$(awk -v s="$CI_S" -v e="$CI_E" '
+      NR<s || NR>e { next }
+      !inb && /}[[:space:]]*catch[[:space:]({]/ {
+        match($0, /^[[:space:]]*/); ind = substr($0, 1, RLENGTH)
+        inb = 1; start = NR; n = 0; next
+      }
+      inb && $0 ~ ("^" ind "}") { print start, NR, n; inb = 0; next }
+      inb && $0 !~ /^[[:space:]]*\/\// && /console\.(error|warn|log)\(/ { n++ }
+      END { if (inb) print start, "offen", n }
+    ' "$SRC")
+    if [ -z "$CATCHES" ]; then
+      ko "clientIdentity hat keinen catch-Zweig mehr (Zeilen $CI_S–$CI_E) — Fehler im Secret-Vergleich laufen dann in den Aufrufer"
+    else
+      STUMM=$(printf '%s\n' "$CATCHES" | awk '$3 == 0 || $2 == "offen" { print $1 }' | tr '\n' ' ' | sed 's/ $//')
+      if [ -z "$STUMM" ]; then
+        ok "catch-Zweig von clientIdentity loggt ($(printf '%s\n' "$CATCHES" | awk '{print "Zeilen "$1"–"$2}' | tr '\n' ' '| sed 's/ $//'))"
+      else
+        ko "catch-Zweig von clientIdentity ab Zeile $STUMM ohne console-Aufruf — Fehler fallen dort still auf CF-Connecting-IP zurueck"
+      fi
+    fi
+  fi
+
   # namespace_id: Soll-Anzahl unabhaengig aus den [[ratelimits]]-Koepfen
   # (§18a k), nicht aus derselben Suche, die die IDs liefert.
   RL_BLOCKS=$(cat "$WR_MCP" "$WR_DEMO" | grep -cE '^[[:space:]]*\[\[ratelimits\]\]' || true)
