@@ -356,6 +356,26 @@ else
   fi
 fi
 
+# --- Actions auf Commit-SHA gepinnt ------------------------------------------
+# Audit 27.12.2026, A3-8. Ein Tag wie `@v7` ist verschiebbar: wer das Repo der
+# Action uebernimmt, liefert damit neuen Code in diese Jobs, ohne dass sich hier
+# eine Zeile aendert. Ein Commit-SHA ist fest. Die Version steht als Kommentar
+# dahinter, damit ein Update lesbar bleibt.
+#
+# Gezaehlt werden ALLE `uses:`-Zeilen und getrennt davon die richtig gepinnten;
+# lokale Actions (`./…`) liegen im Checkout und brauchen keinen Pin.
+PIN_ALLE=$(grep -HnE '^[[:space:]]*(-[[:space:]]+)?uses:' "$REPO_ROOT"/.github/workflows/*.yml "$REPO_ROOT"/.github/workflows/*.yaml 2>/dev/null \
+           | grep -vE 'uses:[[:space:]]*["'"'"']?\./' | sed "s#^$REPO_ROOT/##")
+PIN_N=$(grep -c . <<<"$PIN_ALLE" || true)
+PIN_OFFEN=$(grep -vE 'uses:[[:space:]]*[A-Za-z0-9_./-]+@[0-9a-f]{40}[[:space:]]+#[[:space:]]*v[0-9]' <<<"$PIN_ALLE" | grep . || true)
+if [ "${PIN_N:-0}" -eq 0 ]; then
+  ko "Keine einzige uses:-Zeile gefunden — die Pin-Pruefung liefe leer-wahr durch (§18a a)"
+elif [ -n "$PIN_OFFEN" ]; then
+  ko "Action nicht auf Commit-SHA mit Versions-Kommentar gepinnt: $(sed 's/:[[:space:]]*\(-[[:space:]]*\)\{0,1\}uses:[[:space:]]*/ /' <<<"$PIN_OFFEN" | tr '\n' ';')"
+else
+  ok "Alle $PIN_N Actions auf Commit-SHA gepinnt, Version als Kommentar"
+fi
+
 # --- Repo-Hygiene · Exec-Bit, Ignore-Regeln, keine getrackten Secrets ---------
 # Zwei Fehlerklassen, die bisher nur auffielen, weil Chris beim Push-Stopp auf den
 # Commit-Stack gesehen hat: ein Testskript ohne Exec-Bit (#3) und ein ungeignortes
