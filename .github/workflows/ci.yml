@@ -562,14 +562,20 @@ jobs:
       # ⚠️ SIE SCHREIBT EINE ZEILE. Der Tanz legt eine `oauth_tokens`-Zeile mit
       # einer Stunde TTL an; die `oauth_codes`-Zeile loescht der Token-Tausch
       # selbst. Mit SUPABASE_SECRET_KEY raeumt die Suite hinter sich auf, ohne
-      # ihn meldet sie das laut und laeuft weiter. Beide Werte kommen aus
-      # Secrets: fehlen sie, sind die Variablen leer und die Suite nimmt den
-      # Melde-Zweig — kein Fehler, nur keine Aufraeumung.
+      # ihn meldet sie das laut und laeuft weiter.
+      #
+      # ⚠️ DIE BEIDEN WERTE GIBT ES NUR BEI PUSH AUF main (Audit 27.12.2026,
+      # A3-10). Auf jedem anderen Branch fuehrt dieser Step ein Skript aus, das
+      # noch niemand geprueft hat. Dort sind die Variablen leer, die Suite nimmt
+      # den Melde-Zweig, und die Zeile laeuft nach einer Stunde ab. Die
+      # Demo-Flaeche selbst wird auf jedem PR unveraendert geprueft.
+      # `|| ''` ist noetig: ohne es kaeme die Zeichenkette "false" an.
+      # Bewacht von tests/source-invariants.sh.
       - name: Demo-Flaeche testen
         if: always() && steps.wait.outputs.skip == 'false'
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          SUPABASE_URL: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SUPABASE_URL || '' }}
+          SUPABASE_SECRET_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SUPABASE_SECRET_KEY || '' }}
         run: |
           set -uo pipefail
           echo "Demo-Flaeche gegen: $TARGET"
@@ -577,10 +583,16 @@ jobs:
           ./tests/demo-surface.sh "$TARGET"
 
   # ---------------------------------------------------------------------------
-  # Der einzige Job, der ein Secret braucht. Deshalb ein EIGENER Job und kein
-  # Step im probe-Job: bei `pull_request` aus einem Fork reicht GitHub keine
-  # Secrets durch. Als Step im probe-Job wuerde jeder Fork-PR den probe-Job rot
-  # faerben; als eigener Job ist das Nicht-Laufen ein eigener, sichtbarer Zustand.
+  # Der einzige Job, der ohne Secret nichts pruefen kann. Deshalb ein EIGENER Job
+  # und kein Step im probe-Job: so ist das Nicht-Laufen ein eigener, sichtbarer
+  # Zustand.
+  #
+  # ⚠️ ER PRUEFT ERST NACH DEM MERGE (Audit 27.12.2026, A3-10): nur bei push auf
+  # main, gegen Production. Vorher bekam tests/authed-smoke.sh den Token in der
+  # Fassung des jeweiligen Branches. Der Preis: eine kaputte Rollenfilterung
+  # faellt hier erst nach dem Deploy auf. Vor dem Merge laesst sich derselbe Test
+  # lokal gegen die Preview fahren:
+  #   ./tests/authed-smoke.sh <preview-url>     # Token aus .gk-ci-token
   #
   # `needs: probe` + `if: always()` — die Kombination ist tragend und die beiden
   # Haelften bedeuten VERSCHIEDENES:
@@ -604,7 +616,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Das Fork-Gate steht auf STEP-Ebene, NICHT am Job. Stuende es am Job, wuerde
+      # Das main-Gate steht auf STEP-Ebene, NICHT am Job. Stuende es am Job, wuerde
       # der ganze Job uebersprungen — einschliesslich der warnenden Steps darunter,
       # und die fehlende Abdeckung waere wieder still.
       #
@@ -618,9 +630,9 @@ jobs:
       # Timeout ist er leer, und `!= 'true'` wuerde zusammen mit always() gegen eine
       # veraltete Preview proben.
       - name: Authed Smoke
-        if: needs.probe.outputs.skip == 'false' && github.event.pull_request.head.repo.fork != true
+        if: needs.probe.outputs.skip == 'false' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          GK_TOKEN: ${{ secrets.GK_CI_TOKEN }}
+          GK_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.GK_CI_TOKEN || '' }}
           TARGET:   ${{ needs.probe.outputs.target }}
         run: |
           set -uo pipefail
@@ -628,16 +640,17 @@ jobs:
           chmod +x tests/authed-smoke.sh
           ./tests/authed-smoke.sh "$TARGET"
 
-      # ZWEI getrennte Hinweise, nicht einer: "kein Secret wegen Fork" und "keine
-      # Flaeche zum Proben" sind verschiedene Ursachen mit verschiedenen Fixes. Ein
+      # ZWEI getrennte Hinweise, nicht einer: "nicht main, also kein Token" und
+      # "keine Flaeche zum Proben" sind verschiedene Ursachen. Ein
       # gemeinsamer Text waere wieder eine Signatur fuer zwei Faelle — derselbe
       # Fehler wie beim doppeldeutigen exit 2.
-      - name: Hinweis — Fork-PR, kein Secret
-        if: github.event.pull_request.head.repo.fork == true
+      # Als notice, nicht als warning: vor dem Merge ist das der Normalfall.
+      - name: Hinweis — nicht main, kein Token
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         run: |
-          echo "::warning::Fork-PR — GitHub reicht keine Secrets durch. Der authentifizierte Smoke-Test ist NICHT gelaufen: Rollenfilterung, gk_-Auth-Pfad und der Beispielwert-Test aus #4 sind in diesem Lauf ungeprueft."
+          echo "::notice::Der authentifizierte Smoke-Test laeuft erst nach dem Merge auf main. Rollenfilterung, gk_-Auth-Pfad und der Beispielwert-Test aus #4 sind in diesem Lauf NICHT geprueft."
 
-      - name: Hinweis — keine Preview-Flaeche
-        if: needs.probe.outputs.skip != 'false' && github.event.pull_request.head.repo.fork != true
+      - name: Hinweis — keine Flaeche
+        if: needs.probe.outputs.skip != 'false' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          echo "::warning::Kein Workers Build fuer diesen Commit (oder Build fehlgeschlagen) — es gibt keine Preview-Flaeche. Der authentifizierte Smoke-Test ist NICHT gelaufen; Rollenfilterung, gk_-Auth-Pfad und der Beispielwert-Test aus #4 sind ungeprueft."
+          echo "::warning::Kein Workers Build fuer diesen Commit (oder Build fehlgeschlagen) — es gibt keine neue Flaeche. Der authentifizierte Smoke-Test ist NICHT gelaufen; Rollenfilterung, gk_-Auth-Pfad und der Beispielwert-Test aus #4 sind ungeprueft."
