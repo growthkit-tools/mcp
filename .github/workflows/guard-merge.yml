@@ -152,6 +152,12 @@ jobs:
           BODY: ${{ github.event.pull_request.body }}
         shell: bash
         run: |
+          # ⚠️ `set +e` IST TRAGEND (Uebernahme von supabase #214). GitHub startet
+          # `shell: bash` mit `-e`, und `set -uo pipefail` hebt das nicht auf. Ohne
+          # diese Zeile bricht der Step an `OUT=$(bash "$GUARD" …)` ab, sobald eine
+          # Regel verletzt ist: der Check ist rot, aber weder die Regel noch die
+          # `::error::`-Zeile steht im Log.
+          set +e
           set -uo pipefail
 
           GUARD=.github/scripts/guard-merge.sh
@@ -167,7 +173,8 @@ jobs:
             '{files: [inputs], body: $body, commits: $c[0]}' < /tmp/guard-merge-files.txt \
             > /tmp/guard-merge-event.json
 
-          # Kein `set -e` hier: der Exit-Code des Guards IST das Ergebnis.
+          # Der Exit-Code des Guards IST das Ergebnis und wird unten ausgewertet —
+          # moeglich nur durch das `set +e` oben.
           OUT=$(bash "$GUARD" < /tmp/guard-merge-event.json 2>&1); RC=$?
           printf '%s\n' "$OUT"
 
