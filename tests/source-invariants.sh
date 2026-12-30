@@ -298,6 +298,36 @@ else
   ko "Kein ?id=eq.-Filter fuer:$SQ_FEHLT — entweder ist der Ersetzungsweg weg, oder der Grep misst nicht, was er soll (§17a)"
 fi
 
+# --- Secrets in Workflows nur fuer Code, der auf main gemergt ist -------------
+# Audit 27.12.2026, A3-10. `push` und `pull_request` fuehren die Skripte des
+# BRANCHES aus. Ein Secret in deren Umgebung liest also jeder Stand, den noch
+# niemand geprueft hat. Erlaubt ist deshalb genau EINE Form, und sie steht auf
+# derselben Zeile wie das Secret:
+#
+#   ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.X || '' }}
+#
+# ⚠️ `|| ''` GEHOERT DAZU. Ohne es ergibt der Ausdruck ausserhalb von main die
+# Zeichenkette "false" — nicht leer, und tests/demo-surface.sh hielte sie fuer
+# einen Schluessel.
+#
+# Gesucht wird das Wort `secrets` in jeder Nicht-Kommentarzeile, nicht nur
+# `secrets.NAME`: `toJSON(secrets)`, `secrets['X']` und `secrets: inherit` geben
+# genauso viel heraus. Das trifft auch Prosa in `name:`- und `echo`-Zeilen; dort
+# steht das Wort deshalb nicht. Eine Ausnahme fuer `echo` liesse
+# `echo ${{ secrets.X }}` durch.
+SEC_FORM="\\$\{\{ github\.event_name == 'push' && github\.ref == 'refs/heads/main' && secrets\.[A-Z0-9_]+ \|\| '' \}\}[[:space:]]*$"
+SEC_ALLE=$(grep -HniE '(^|[^[:alnum:]_])secrets([^[:alnum:]_]|$)' "$REPO_ROOT"/.github/workflows/*.yml "$REPO_ROOT"/.github/workflows/*.yaml 2>/dev/null \
+           | sed "s#^$REPO_ROOT/.github/workflows/##" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#')
+SEC_N=$(grep -c . <<<"$SEC_ALLE" || true)
+SEC_OFFEN=$(grep -vE "$SEC_FORM" <<<"$SEC_ALLE" | grep . || true)
+if [ "${SEC_N:-0}" -eq 0 ]; then
+  ko "Kein Workflow nennt ein Secret — entweder sind sie alle weg (dann diese Pruefung streichen), oder die Suche misst nichts (§17a)"
+elif [ -n "$SEC_OFFEN" ]; then
+  ko "Secret ohne main-Bedingung im Workflow: $(sed 's/:[[:space:]]*/ /2' <<<"$SEC_OFFEN" | tr '\n' ';')"
+else
+  ok "Alle $SEC_N Secret-Zugriffe in Workflows nur bei push auf main"
+fi
+
 # --- pull_request_target nur mit base.sha-Checkout ---------------------------
 # DIE GEFAHR, und sie ist die bekannteste in GitHub Actions.
 # `pull_request_target` laeuft im privilegierten Kontext des BASIS-Repos — mit
