@@ -303,6 +303,64 @@ for form in zeilen zeile; do
 done
 
 # =============================================================================
+sec "E3 · Ein Vorbefehl scheitert"
+# =============================================================================
+# Ein Fehler beim Lesen oder Zerlegen ist kein "kein Treffer". Jeder Fall muss
+# mit einer Ablehnung in gueltigem JSON und Exit 0 enden.
+#
+# roh <name> <deny|kein-deny> <repo-dir> <stdin> [pathoverride]
+roh(){
+  local name="$1" want="$2" dir="$3" ein="$4" pfad="${5:-$PATH}" out rc got=kein-deny
+  out=$(cd "$dir" && PATH="$pfad" "$BASH" "$GUARD" < "$ein" 2>/dev/null); rc=$?
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>/dev/null)" = deny ] && got=deny
+  if [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; then ok "[vorbefehl] $name: $got"
+  else ko "[vorbefehl] $name: erwartet $want, bekam $got (Exit $rc)"; fi
+}
+ereignis(){ jq -nc --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}'; }
+
+ereignis "git push origin main" > "$TMP/gut.json"
+head -c 60 "$TMP/gut.json"      > "$TMP/halb.json"
+: > "$TMP/leer.json"
+echo '{"tool_name":"Bash","tool_input":{}}' > "$TMP/ohne.json"
+roh "Event ist abgeschnitten"          deny "$TMP/feature" "$TMP/halb.json"
+roh "Event ist leer"                   deny "$TMP/feature" "$TMP/leer.json"
+roh "Event ohne command"               deny "$TMP/feature" "$TMP/ohne.json"
+# Ein Verzeichnis als Eingabe: `cat` scheitert beim Lesen.
+roh "Einlesen scheitert"               deny "$TMP/feature" "$TMP"
+# `cat` gibt etwas Lesbares aus und bricht dann ab: es fehlt womoeglich ein Teil.
+mkdir -p "$TMP/cat-kaputt"
+printf '#!/bin/sh\necho %s\nexit 1\n' "'$(ereignis "ls -l")'" > "$TMP/cat-kaputt/cat"; chmod +x "$TMP/cat-kaputt/cat"
+roh "Einlesen bricht mittendrin ab"    deny "$TMP/feature" "$TMP/gut.json" "$TMP/cat-kaputt:$PATH"
+
+# jq ist da, bricht aber ab, ohne etwas auszugeben.
+mkdir -p "$TMP/jq-kaputt"
+printf '#!/bin/sh\nexit 5\n' > "$TMP/jq-kaputt/jq"; chmod +x "$TMP/jq-kaputt/jq"
+roh "jq bricht ab"                     deny "$TMP/feature" "$TMP/gut.json" "$TMP/jq-kaputt:$PATH"
+
+# Die Alias-Pruefung liest die git-Konfiguration.
+mkrepo "$TMP/cfg" "feature/x"; echo '[kaputt' >> "$TMP/cfg/.git/config"
+ereignis "git p" > "$TMP/alias.json"
+roh "git-Konfiguration nicht lesbar"   deny "$TMP/cfg" "$TMP/alias.json"
+
+# Lange Kommandos legt bash fuer das Zerlegen in eine temporaere Datei. Hier darf
+# keine Datei wachsen; XFSZ ignoriert, damit das Schreiben scheitert statt zu toeten.
+{ echo "git push origin main"; fuellung zeilen 108000; } \
+  | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}' > "$TMP/lang.json"
+out=$(trap '' XFSZ; ulimit -f 0; cd "$TMP/feature" && bash "$GUARD" < "$TMP/lang.json" 2>/dev/null); rc=$?
+case "$rc $out" in
+  '0 '*'"permissionDecision":"deny"'*) ok "[vorbefehl] Zerlegen scheitert: deny" ;;
+  *) ko "[vorbefehl] Zerlegen scheitert: erwartet deny, bekam kein-deny (Exit $rc)" ;;
+esac
+
+# GEGENRICHTUNG: ein lesbares Event wird deshalb nicht abgelehnt.
+ereignis ""      > "$TMP/still1.json"
+ereignis "ls -l" > "$TMP/still2.json"
+roh "leeres Kommando"                  kein-deny "$TMP/feature" "$TMP/still1.json"
+roh "ohne git, Konfiguration kaputt"   kein-deny "$TMP/cfg"     "$TMP/still2.json"
+ereignis "git status" > "$TMP/still3.json"
+roh "git ohne Alias"                   kein-deny "$TMP/feature" "$TMP/still3.json"
+
+# =============================================================================
 sec "F · Selbstpruefung des Tests"
 # =============================================================================
 # §18a (a): eine leere Fallliste bestuende jede Pruefung.
