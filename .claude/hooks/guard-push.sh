@@ -28,7 +28,9 @@
 # selbst. Der schnelle Pfad unten haelt die Kosten dafuer klein.
 # ─────────────────────────────────────────────────────────────────────────────
 
-set -uo pipefail
+# Bewusst OHNE `pipefail`: in `printf … | grep -q …` zaehlt allein das Ergebnis
+# von grep. Bewacht von tests/guard-push.sh, Abschnitt E2.
+set -u
 
 PROTECTED='main master'
 
