@@ -34,7 +34,7 @@ on:
   # Skript, und das Skript wuerde gar nicht mehr aufgerufen.
   #
   # `pull_request_target` nimmt die Definition aus dem BASIS-Branch. Damit kommt
-  # BEIDES aus `main`: die Regeln (ueber den base.sha-Checkout, s.u.) und die
+  # BEIDES aus `main`: die Regeln (ueber den Checkout von main, s.u.) und die
   # Verdrahtung.
   #
   # ⚠️ WARUM DAS HIER SICHER IST. `pull_request_target` laeuft im privilegierten
@@ -42,7 +42,7 @@ on:
   # ist, in diesem Kontext den PR-CODE auszuchecken und auszufuehren: das ist
   # Remote Code Execution mit dem Repo-Token, fuer jeden, der einen PR oeffnen
   # darf. Dieser Workflow tut das ausdruecklich NICHT:
-  #   * der Checkout steht auf `base.sha` — kein Byte aus dem PR;
+  #   * der Checkout steht auf `refs/heads/main` — kein Byte aus dem PR;
   #   * ausgefuehrt wird nur `.github/scripts/guard-merge.sh` aus der Basis;
   #   * PR-Daten (Dateiliste, Body, Commit-Messages) sind DATEN, nie Code: der
   #     Body geht ueber `env`, nicht per ${{ }} in eine run-Zeile, und die
@@ -53,7 +53,7 @@ on:
   # `ref: refs/pull/.../merge` eintraegt, macht aus diesem Workflow eine
   # RCE-Luecke. Deshalb steht die Regel zusaetzlich als Assertion:
   # tests/source-invariants.sh, Abschnitt "pull_request_target nur mit
-  # base.sha-Checkout".
+  # base.sha-Checkout" (heute: nur refs/heads/main).
   pull_request_target:
     # `edited` ist tragend: R1' und R2 lesen die PR-BESCHREIBUNG. Ohne diesen
     # Typ bliebe ein PR rot, nachdem der Beleg nachgetragen wurde.
@@ -71,13 +71,14 @@ jobs:
     name: guard-merge
     runs-on: ubuntu-latest
     steps:
-      # ⚠️ DER GUARD KOMMT AUS DER BASIS, NICHT AUS DEM PR. Mit `base.sha`
-      # urteilt immer der Stand, der auf `main` gemergt ist. Der Preis ist
+      # ⚠️ DER GUARD KOMMT AUS DEM AKTUELLEN main, NICHT AUS DEM PR. Nicht ueber
+      # `base.sha`: der Wert stammt aus dem Ereignis und wandert nicht mit, wenn
+      # `main` weiterlaeuft (gemessen am 30.12.2026 in supabase). Der Preis ist
       # gewollt: eine Aenderung am Guard wirkt erst NACH ihrem Merge, und
       # diesen Merge macht ein Mensch (R4).
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/main
 
       - name: Dateiliste holen
         env:
@@ -155,11 +156,11 @@ jobs:
           set -uo pipefail
 
           GUARD=.github/scripts/guard-merge.sh
-          # Der Guard stammt aus base.sha. Fehlt er dort, ist das kein Grund
+          # Der Guard stammt aus main. Fehlt er dort, ist das kein Grund
           # durchzuwinken: bei seinem EIGENEN ersten PR existiert er auf `main`
           # noch nicht, und genau dann muss ein Mensch hinsehen.
           if [ ! -f "$GUARD" ]; then
-            echo "::error::$GUARD existiert im Basis-Stand nicht — der Guard urteilt nur aus dem Stand von main. Dieser PR geht an einen Menschen."
+            echo "::error::$GUARD existiert auf main nicht — der Guard urteilt nur aus dem Stand von main. Dieser PR geht an einen Menschen."
             exit 1
           fi
 
