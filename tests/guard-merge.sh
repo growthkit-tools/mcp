@@ -22,7 +22,8 @@
 #   R2  Falsifikationsbeleg, wenn Code oder Suiten beruehrt sind — im Body ODER
 #       in einer Commit-Message (§18b dieses Repos legt ihn in den Commit).
 #   R3  entfaellt: es gibt hier keine geteilte Schicht (gemessen, s. Guard).
-#   R4  keine Workflows, nicht der Guard selbst.
+#   R4  nicht das Netz: .github/**, Agent-Konfiguration, lokale Hooks,
+#       Secret-Scan-Regeln, CODEOWNERS und die Tests dieses Guards.
 #
 # WARUM DIE FIXTURES INLINE STEHEN: eine Dateiliste ist eine Handvoll Strings.
 # Als Datei waere sie eine zweite Stelle, an der derselbe Fall steht.
@@ -139,6 +140,63 @@ check R4 1 '^R4: .*workflows/ci\.yml' "$(ev '[".github/workflows/ci.yml"]' "$FAL
 check R4 1 '^R4: .*guard-merge' "$(ev '[".github/scripts/guard-merge.sh"]' "$FALSI")"
 check R4 1 '^R4: .*guard-merge' "$(ev '["tests/guard-merge.sh"]' "$FALSI")"
 
+# ── Agent-Konfiguration und .github/** (Audit 27.12.2026, A3-1 und A3-2) ─────
+# Vorlage: supabase #259. Ein Coding-Agent fuehrt diese Dateien beim OEFFNEN des
+# Repos aus (Hooks, Tasks, MCP-Server) oder liest sie als Anweisung. Bis zum
+# 30.12.2026 waren alle Faelle dieser Liste gruen, `.claude/hooks/**` und
+# `.githooks/**` sobald irgendwo im PR das Wort "falsifi…" stand. Deshalb tragen
+# ALLE Faelle hier den Beleg im Body: er darf sie nicht freikaufen.
+#
+# Je Pfad EIN Fall mit dem Pfad in der erwarteten Meldung: eine Sammelliste
+# waere schon rot, wenn ein einziger Pfad getroffen wird (§18a d).
+R4_GESCHUETZT=".github/setup.js
+.github/dependabot.yml
+.github/scripts/neu.sh
+.claude/settings.json
+.claude/hooks/guard-push.sh
+.gemini/settings.json
+.cursor/rules/setup.mdc
+.vscode/tasks.json
+.mcp.json
+CLAUDE.md
+AGENTS.md
+mcp-directory-shim/.claude/settings.json
+mcp-directory-shim/AGENTS.md
+mcp-directory-shim/.mcp.json
+.gemini
+.Claude/settings.json"
+# Die letzten beiden Zeilen: `.gemini` als Symlink auf einen ungeschuetzten
+# Ordner, und eine abweichende Schreibweise. Auf dem Mac (Dateisystem ohne
+# Gross/klein) landet `.Claude/settings.json` in `.claude/`.
+while IFS= read -r p; do
+  check "R4-agent $p" 1 "^R4: $(printf '%s' "$p" | sed 's/\./\\./g') geaendert" \
+    "$(ev "$(jq -nc --arg p "$p" '[$p]')" "$FALSI")"
+done <<<"$R4_GESCHUETZT"
+
+# ── Lokaler Hook, Secret-Scan, Zustaendigkeiten ──────────────────────────────
+# `.githooks/pre-commit` laeuft bei jedem lokalen Commit, `.gitleaks.toml`
+# entscheidet, was der Secret-Scan uebersieht, `CODEOWNERS`, wer reviewt.
+# GitHub liest CODEOWNERS an drei Orten: `.github/` (oben schon enthalten),
+# Wurzel und `docs/`.
+R4_NETZ=".githooks/pre-commit
+.githooks/lib/x.sh
+.githooks
+.gitleaks.toml
+CODEOWNERS
+docs/CODEOWNERS
+Docs/codeowners"
+while IFS= read -r p; do
+  check "R4-netz $p" 1 "^R4: $(printf '%s' "$p" | sed 's/\./\\./g') geaendert" \
+    "$(ev "$(jq -nc --arg p "$p" '[$p]')" "$FALSI")"
+done <<<"$R4_NETZ"
+
+# Der Beleg in einer COMMIT-Message kauft genauso wenig frei. Nur hier liest R2
+# auch die Commits (anders als in supabase).
+check R4-stichwort-commit 1 '^R4: \.claude/hooks/guard-push\.sh geaendert' \
+  "$(ev '[".claude/hooks/guard-push.sh"]' "$OHNE" '["fix: x\n\nFALSIFIZIERT, drei Injektionen"]')"
+check R4-stichwort-commit 1 '^R4: \.githooks/pre-commit geaendert' \
+  "$(ev '[".githooks/pre-commit"]' "$OHNE" '["fix: x\n\nFALSIFIZIERT, drei Injektionen"]')"
+
 # Mehrere Regeln gleichzeitig: jede bekommt ihre eigene Zeile.
 check mehrfach 1 "^R1': " "$(ev '["index.js","tests/golden/tools.json"]' "$OHNE")"
 check mehrfach 1 '^R2: '  "$(ev '["index.js","tests/golden/tools.json"]' "$OHNE")"
@@ -167,12 +225,31 @@ check gegen-R2-commit 0 '-' \
 check gegen-R2-schreibweise 0 '-' "$(ev '["index.js"]' '## Falsifikation')"
 check gegen-R2-schreibweise 0 '-' "$(ev '["index.js"]' 'falsifiziert am 22.09.')"
 
-# Ein Docs-PR hat nichts zu falsifizieren.
-check gegen-R2-docs 0 '-' "$(ev '["README.md","AGENTS.md"]' "$OHNE")"
+# Ein Docs-PR hat nichts zu falsifizieren. (AGENTS.md stand bis zum 30.12.2026
+# mit in diesem Fall; es ist Anweisung an einen Agenten und gehoert jetzt zu R4.)
+check gegen-R2-docs 0 '-' "$(ev '["README.md","specs/notiz.md"]' "$OHNE")"
 # Fixtures und Golden-Dokumentation sind KEIN Code im Sinne von R2 — aber
 # tests/ ist es, also bleibt eine Fixture-Aenderung beleg-pflichtig. Die
 # Gegenprobe hier ist eine Datei AUSSERHALB der R2-Pfade.
 check gegen-R2-docs 0 '-' "$(ev '["server.json","glama.json"]' "$OHNE")"
+
+# R4: aehnliche Namen ohne diese Wirkung bleiben gruen. Ohne sie bestuende auch
+# ein Muster, das nur nach "claude" oder "agents" sucht.
+check gegen-R4-agent 0 '^guard-merge: keine Regel verletzt' "$(ev '[
+    "mcp-directory-shim/src/claude.ts",
+    "specs/SPEC-agents.md",
+    "specs/CLAUDE.md.txt",
+    "specs/beispiel.mcp.json",
+    "specs/github/notiz.md",
+    "specs/x.vscode/tasks.json"]' "$FALSI")"
+# Gleiche Namen an Orten, die weder git noch gitleaks noch GitHub auswertet.
+check gegen-R4-netz 0 '^guard-merge: keine Regel verletzt' "$(ev '[
+    "tests/fixtures/.gitleaks.toml",
+    "tests/fixtures/.githooks/pre-commit",
+    "docs/githooks/pre-commit.md",
+    "docs/CODEOWNERS.md",
+    "docs/team/CODEOWNERS",
+    "mcp-directory-shim/CODEOWNERS"]' "$FALSI")"
 
 # =============================================================================
 sec "D · Fail-closed — Eingabe kaputt heisst NICHT gruen"
@@ -203,7 +280,7 @@ fi
 # Jede Regel und jede Gegenprobe muss mindestens einmal ausgeloest worden sein.
 # Ohne das faellt beim Loeschen von Faellen die Abdeckung, ohne dass etwas rot
 # wird.
-EXPECTED_LABELS="gruen R1 R1-ohne-grund R2 R4 mehrfach failclosed gegen-R1 gegen-R2-commit gegen-R2-schreibweise gegen-R2-docs"
+EXPECTED_LABELS="gruen R1 R1-ohne-grund R2 R4 mehrfach failclosed gegen-R1 gegen-R2-commit gegen-R2-schreibweise gegen-R2-docs R4-agent R4-netz R4-stichwort-commit gegen-R4-agent gegen-R4-netz"
 MISSING=""
 for l in $EXPECTED_LABELS; do
   case " $COVERED " in *" $l "*) ;; *) MISSING="$MISSING $l" ;; esac
