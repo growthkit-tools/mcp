@@ -783,8 +783,9 @@ Repo gibt es dafür zwei Stellen:
 
 - **`tests/guard-push.sh`, Abschnitt F — „Selbstpruefung des Tests".** Er prüft, dass die
   Fallliste nicht leer ist, dass **alle 13 Entscheidungszweige** des Guards getroffen wurden
-  und dass **beide Ausgänge** (`allow` über `feature-push`, `deny` über `protected-named`)
-  im selben Lauf vorkamen. Ein Guard, der immer dasselbe sagt, wäre sonst von einem
+  und dass **beide Ausgänge** (still über `feature-push`, `deny` über `protected-named`)
+  im selben Lauf vorkamen. Ein `allow` gibt der Guard seit dem 30.12.2026 nie mehr aus:
+  es hieße „ohne Rückfrage ausführen", nicht „kein Einwand". Ein Guard, der immer dasselbe sagt, wäre sonst von einem
   funktionierenden nicht zu unterscheiden.
 - **`tests/source-invariants.sh`, Abschnitt „Repo-Hygiene".** Die **Negativkontrolle**
   „diese Kerndateien dürfen NICHT ignoriert sein" steht dauerhaft neben der Positivliste,
