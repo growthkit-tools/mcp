@@ -255,6 +255,54 @@ sec "E · Fehlendes jq"
 check jq-missing "$TMP/feature" deny "git push origin main" "$NOJQ"
 
 # =============================================================================
+sec "E2 · Lange Kommandos"
+# =============================================================================
+# Die Entscheidung haengt nicht von der Laenge des Kommandos ab. Geprueft bei
+# 54 KB und 108 KB, mit zwei Formen von Fuellung: viele kurze Zeilen und eine
+# einzige lange.
+#
+# Eigener Helfer statt check(): der druckt das ganze Kommando in die Meldung.
+#
+# ⚠️ DIE DAUER GEHOERT DAZU. .claude/settings.json gibt dem Hook 10 s.
+fuellung(){ # fuellung <zeilen|zeile> <bytes>
+  if [ "$1" = zeilen ]; then
+    awk -v n="$2" 'BEGIN { z = "# fuellzeile fuellzeile fuellzeile\n"; for (i = 0; i < n; i += length(z)) printf "%s", z }'
+  else
+    awk -v n="$2" 'BEGIN { printf "# "; for (i = 2; i < n; i++) printf "x" }'
+  fi
+}
+lang(){ # lang <deny|kein-deny> <kommando> <zeilen|zeile> <kb> <wiederholungen>
+  local want="$1" cmd="$2" form="$3" kb="$4" n="$5" i out rc got falsch=0 t0 dauer
+  { printf '%s\n' "$cmd"; fuellung "$form" $((kb * 1000)); } \
+    | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}' > "$TMP/lang.json"
+  if [ "$(wc -c < "$TMP/lang.json")" -lt $((kb * 1000)) ]; then
+    ko "[lang] Testdaten zu kurz, der Fall $kb KB misst nichts — $cmd"; return
+  fi
+  t0=$SECONDS
+  for ((i = 0; i < n; i++)); do
+    out=$(cd "$TMP/feature" && bash "$GUARD" < "$TMP/lang.json" 2>/dev/null); rc=$?
+    case "$out" in *'"permissionDecision":"deny"'*) got=deny ;; *) got=kein-deny ;; esac
+    { [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; } || falsch=$((falsch + 1))
+  done
+  dauer=$(( (SECONDS - t0) / n ))
+  if [ "$falsch" -gt 0 ]; then
+    ko "[lang] $falsch von $n nicht '$want' bei $kb KB ($form) — $cmd"
+  elif [ "$dauer" -ge 5 ]; then
+    ko "[lang] $dauer s je Aufruf bei $kb KB ($form), der Hook hat 10 s — $cmd"
+  else
+    ok "[lang] $n von $n $want bei $kb KB ($form) — $cmd"
+  fi
+}
+for form in zeilen zeile; do
+  for kb in 54 108; do
+    lang deny "git push origin main"           "$form" "$kb" 5
+    lang deny 'bash -c "git push origin main"' "$form" "$kb" 5
+    # GEGENRICHTUNG: Laenge allein ist kein Ablehnungsgrund.
+    lang kein-deny "git push origin feature/x" "$form" "$kb" 3
+  done
+done
+
+# =============================================================================
 sec "F · Selbstpruefung des Tests"
 # =============================================================================
 # §18a (a): eine leere Fallliste bestuende jede Pruefung.
