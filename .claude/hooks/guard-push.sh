@@ -55,12 +55,28 @@ deny(){
 # Der Zweig bleibt deshalb, aber deny() kommt jetzt ohne jq aus.
 command -v jq >/dev/null 2>&1 || deny "guard-push: jq fehlt — ohne jq kann der Guard das Event nicht lesen, also lehnt er ab (fail-closed)."
 
-EVENT=$(cat)
-CMD=$(printf '%s' "$EVENT" | jq -r '.tool_input.command // ""' 2>/dev/null)
+# Ein Fehler beim Lesen ist kein "kein Treffer": ohne gelesenes Kommando gibt es
+# nichts zu beurteilen, also Ablehnung. `jq -e` mit `strings` scheitert auch, wenn
+# das Feld fehlt; ein leeres Kommando ("") ist dagegen lesbar.
+EVENT=$(cat) || deny "guard-push: Das Event liess sich nicht einlesen — Ablehnung (fail-closed)."
+case "$EVENT" in
+  *[![:space:]]*) ;;
+  *) deny "guard-push: Das Event ist leer — Ablehnung (fail-closed)." ;;
+esac
+CMD=$(printf '%s' "$EVENT" | jq -er '.tool_input.command | strings' 2>/dev/null) \
+  || deny "guard-push: Aus dem Event liess sich kein Kommando lesen — Ablehnung (fail-closed)."
+
+# ⚠️ WORTSUCHE MIT case, NICHT MIT `… | grep -q`. Der Vergleich laeuft in der
+# Shell selbst: es gibt keinen zweiten Prozess, dessen Ende das Ergebnis aendern
+# koennte. Die Leerzeichen um $CMD ersetzen Zeilenanfang und Zeilenende.
+# Bewacht von tests/guard-push.sh, Abschnitte E2 und E3.
 
 # Schneller Pfad: ohne `git` im Kommando ist es kein Push. Das ist die EINZIGE
 # Stelle, an der ohne Ansehen des Ziels erlaubt wird.
-printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])git([^[:alnum:]_-]|$)' || allow
+case " $CMD " in
+  *[![:alnum:]_-]git[![:alnum:]_-]*) ;;
+  *) allow ;;
+esac
 
 # --- Ab hier ist git im Spiel. Alles Undurchschaubare wird abgelehnt. --------
 
@@ -104,7 +120,11 @@ esac
 #             sind sie Daten; erst wenn tatsaechlich ein Push stattfindet,
 #             machen sie dessen Ziel unlesbar.
 # ─────────────────────────────────────────────────────────────────────────────
-if printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])push([^[:alnum:]_-]|$)'; then
+case " $CMD " in
+  *[![:alnum:]_-]push[![:alnum:]_-]*) HAT_PUSH=1 ;;
+  *) HAT_PUSH=0 ;;
+esac
+if [ "$HAT_PUSH" -eq 1 ]; then
   case "$CMD" in
     *'eval '*|*'bash -c'*|*'sh -c'*|*'xargs'*)
       deny "guard-push: Kommando fuehrt eine Zeichenkette aus (eval, bash -c, sh -c oder xargs) und enthaelt das Wort 'push'. Was dabei ausgefuehrt wird, ist statisch nicht bestimmbar — Ablehnung (fail-closed). Ohne Indirektion neu formulieren." ;;
@@ -113,7 +133,17 @@ fi
 
 # git-Aliase koennen einen Push verstecken (`git p`). Wenn irgendein Alias in
 # diesem Repo auf push zeigt, ist eine Praefix-Erkennung nicht mehr verlaesslich.
-ALIAS_PUSH=$(git config --get-regexp '^alias\.' 2>/dev/null | grep -i 'push' | awk '{print $1}' | sed 's/^alias\.//' | tr '\n' ' ')
+# `git config` endet mit 0 (Aliase da) oder 1 (keine); alles andere ist ein Fehler.
+ALIASE=$(git config --get-regexp '^alias\.' 2>/dev/null); ALIAS_RC=$?
+[ "$ALIAS_RC" -le 1 ] || deny "guard-push: Die git-Konfiguration ist nicht lesbar (Exit $ALIAS_RC), Aliase sind damit nicht pruefbar — Ablehnung (fail-closed)."
+ALIAS_PUSH=""
+while IFS= read -r z; do
+  case "$z" in
+    *[Pp][Uu][Ss][Hh]*) z="${z%%[[:space:]]*}"; ALIAS_PUSH="$ALIAS_PUSH ${z#alias.}" ;;
+  esac
+done <<EOF || deny "guard-push: Die Alias-Liste liess sich nicht zerlegen — Ablehnung (fail-closed)."
+$ALIASE
+EOF
 if [ -n "$ALIAS_PUSH" ]; then
   for a in $ALIAS_PUSH; do
     case "$CMD" in
@@ -123,8 +153,8 @@ if [ -n "$ALIAS_PUSH" ]; then
 fi
 
 # Kein `push` im Kommando -> es ist ein anderer git-Befehl.
-# Bleibt als schneller Vorfilter: die Zerlegung unten kostet mehr als ein grep.
-printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])push([^[:alnum:]_-]|$)' || allow
+# Bleibt als schneller Vorfilter: die Zerlegung unten kostet mehr.
+[ "$HAT_PUSH" -eq 1 ] || allow
 
 # ═════════════════════════════════════════════════════════════════════════════
 # VERENGUNG (24.08.2026) — Kommandostruktur statt Kommandotext.
@@ -233,7 +263,7 @@ while IFS= read -r seg; do
   if seg_is_push "$seg"; then
     PUSH_SEGS="$PUSH_SEGS$seg$NL"
   fi
-done <<EOF
+done <<EOF || deny "guard-push: Das Kommando liess sich nicht zerlegen — Ablehnung (fail-closed)."
 $SEGS
 EOF
 
@@ -308,7 +338,7 @@ while IFS= read -r pseg; do
         *) deny "guard-push: Refspec mit ':' im Push-Kommando — die Zielseite wird nicht interpretiert, weil ein Fehlgriff auf main landen koennte. Ablehnung (fail-closed). Ohne Refspec pushen." ;;
       esac ;;
   esac
-done <<EOF
+done <<EOF || deny "guard-push: Die Push-Segmente liessen sich nicht zerlegen — Ablehnung (fail-closed)."
 $PUSH_SEGS
 EOF
 

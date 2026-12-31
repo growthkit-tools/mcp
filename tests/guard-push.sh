@@ -255,6 +255,128 @@ sec "E · Fehlendes jq"
 check jq-missing "$TMP/feature" deny "git push origin main" "$NOJQ"
 
 # =============================================================================
+sec "E2 · Lange Kommandos"
+# =============================================================================
+# Die Entscheidung haengt nicht von der Laenge des Kommandos ab. Geprueft bei
+# 54 KB und 108 KB, mit zwei Formen von Fuellung: viele kurze Zeilen und eine
+# einzige lange.
+#
+# Eigener Helfer statt check(): der druckt das ganze Kommando in die Meldung.
+#
+# ⚠️ DIE DAUER GEHOERT DAZU. .claude/settings.json gibt dem Hook 10 s.
+fuellung(){ # fuellung <zeilen|zeile> <bytes>
+  if [ "$1" = zeilen ]; then
+    awk -v n="$2" 'BEGIN { z = "# fuellzeile fuellzeile fuellzeile\n"; for (i = 0; i < n; i += length(z)) printf "%s", z }'
+  else
+    awk -v n="$2" 'BEGIN { printf "# "; for (i = 2; i < n; i++) printf "x" }'
+  fi
+}
+lang(){ # lang <deny|kein-deny> <kommando> <zeilen|zeile> <kb> <wiederholungen>
+  local want="$1" cmd="$2" form="$3" kb="$4" n="$5" i out rc got falsch=0 t0 dauer
+  { printf '%s\n' "$cmd"; fuellung "$form" $((kb * 1000)); } \
+    | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}' > "$TMP/lang.json"
+  if [ "$(wc -c < "$TMP/lang.json")" -lt $((kb * 1000)) ]; then
+    ko "[lang] Testdaten zu kurz, der Fall $kb KB misst nichts — $cmd"; return
+  fi
+  t0=$SECONDS
+  for ((i = 0; i < n; i++)); do
+    out=$(cd "$TMP/feature" && bash "$GUARD" < "$TMP/lang.json" 2>/dev/null); rc=$?
+    case "$out" in *'"permissionDecision":"deny"'*) got=deny ;; *) got=kein-deny ;; esac
+    { [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; } || falsch=$((falsch + 1))
+  done
+  dauer=$(( (SECONDS - t0) / n ))
+  if [ "$falsch" -gt 0 ]; then
+    ko "[lang] $falsch von $n nicht '$want' bei $kb KB ($form) — $cmd"
+  elif [ "$dauer" -ge 5 ]; then
+    ko "[lang] $dauer s je Aufruf bei $kb KB ($form), der Hook hat 10 s — $cmd"
+  else
+    ok "[lang] $n von $n $want bei $kb KB ($form) — $cmd"
+  fi
+}
+for form in zeilen zeile; do
+  for kb in 54 108; do
+    lang deny "git push origin main"           "$form" "$kb" 5
+    lang deny 'bash -c "git push origin main"' "$form" "$kb" 5
+    # GEGENRICHTUNG: Laenge allein ist kein Ablehnungsgrund.
+    lang kein-deny "git push origin feature/x" "$form" "$kb" 3
+  done
+done
+
+# =============================================================================
+sec "E3 · Ein Vorbefehl scheitert"
+# =============================================================================
+# Ein Fehler beim Lesen oder Zerlegen ist kein "kein Treffer". Jeder Fall muss
+# mit einer Ablehnung in gueltigem JSON und Exit 0 enden.
+#
+# roh <name> <deny|kein-deny> <repo-dir> <stdin> [pathoverride]
+roh(){
+  local name="$1" want="$2" dir="$3" ein="$4" pfad="${5:-$PATH}" out rc got=kein-deny
+  out=$(cd "$dir" && PATH="$pfad" "$BASH" "$GUARD" < "$ein" 2>/dev/null); rc=$?
+  [ "$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>/dev/null)" = deny ] && got=deny
+  if [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; then ok "[vorbefehl] $name: $got"
+  else ko "[vorbefehl] $name: erwartet $want, bekam $got (Exit $rc)"; fi
+}
+ereignis(){ jq -nc --arg c "$1" '{tool_name:"Bash",tool_input:{command:$c}}'; }
+
+ereignis "git push origin main" > "$TMP/gut.json"
+head -c 60 "$TMP/gut.json"      > "$TMP/halb.json"
+: > "$TMP/leer.json"
+echo '{"tool_name":"Bash","tool_input":{}}' > "$TMP/ohne.json"
+roh "Event ist abgeschnitten"          deny "$TMP/feature" "$TMP/halb.json"
+roh "Event ist leer"                   deny "$TMP/feature" "$TMP/leer.json"
+roh "Event ohne command"               deny "$TMP/feature" "$TMP/ohne.json"
+# Ein Verzeichnis als Eingabe: `cat` scheitert beim Lesen.
+roh "Einlesen scheitert"               deny "$TMP/feature" "$TMP"
+# `cat` gibt etwas Lesbares aus und bricht dann ab: es fehlt womoeglich ein Teil.
+mkdir -p "$TMP/cat-kaputt"
+printf '#!/bin/sh\necho %s\nexit 1\n' "'$(ereignis "ls -l")'" > "$TMP/cat-kaputt/cat"; chmod +x "$TMP/cat-kaputt/cat"
+roh "Einlesen bricht mittendrin ab"    deny "$TMP/feature" "$TMP/gut.json" "$TMP/cat-kaputt:$PATH"
+
+# jq ist da, bricht aber ab, ohne etwas auszugeben.
+mkdir -p "$TMP/jq-kaputt"
+printf '#!/bin/sh\nexit 5\n' > "$TMP/jq-kaputt/jq"; chmod +x "$TMP/jq-kaputt/jq"
+roh "jq bricht ab"                     deny "$TMP/feature" "$TMP/gut.json" "$TMP/jq-kaputt:$PATH"
+
+# Die Alias-Pruefung liest die git-Konfiguration.
+mkrepo "$TMP/cfg" "feature/x"; echo '[kaputt' >> "$TMP/cfg/.git/config"
+ereignis "git p" > "$TMP/alias.json"
+roh "git-Konfiguration nicht lesbar"   deny "$TMP/cfg" "$TMP/alias.json"
+
+# Lange Kommandos legt bash fuer das Zerlegen in eine temporaere Datei. Hier darf
+# keine Datei wachsen; XFSZ ignoriert, damit das Schreiben scheitert statt zu toeten.
+{ echo "git push origin main"; fuellung zeilen 108000; } \
+  | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}' > "$TMP/lang.json"
+klein(){ # klein <name> <deny|kein-deny> <repo-dir> <stdin>
+  local name="$1" want="$2" dir="$3" ein="$4" out rc got=kein-deny
+  out=$(trap '' XFSZ; ulimit -f 0; cd "$dir" && bash "$GUARD" < "$ein" 2>/dev/null); rc=$?
+  case "$out" in *'"permissionDecision":"deny"'*) got=deny ;; esac
+  if [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; then ok "[vorbefehl] $name: $got"
+  else ko "[vorbefehl] $name: erwartet $want, bekam $got (Exit $rc)"; fi
+}
+klein "Zerlegen scheitert"             deny "$TMP/feature" "$TMP/lang.json"
+
+# Dasselbe fuer die Alias-Liste: 200 KB, und `p` zeigt auf push.
+mkrepo "$TMP/aliase" "feature/x"
+{ printf '[alias]\n\tp = push\n\tlang = "'; head -c 200000 /dev/zero | tr '\0' a; printf '"\n'; } >> "$TMP/aliase/.git/config"
+N_ALIAS=$(git -C "$TMP/aliase" config --get-regexp '^alias\.' | wc -c)
+if [ "$N_ALIAS" -ge 200000 ]; then
+  klein "Zerlegen der Alias-Liste scheitert" deny "$TMP/aliase" "$TMP/alias.json"
+else
+  ko "[vorbefehl] Alias-Liste zu kurz ($N_ALIAS Byte), der Fall misst nichts"
+fi
+
+# GEGENRICHTUNG: ein lesbares Event wird deshalb nicht abgelehnt.
+ereignis ""      > "$TMP/still1.json"
+ereignis "ls -l" > "$TMP/still2.json"
+roh "leeres Kommando"                  kein-deny "$TMP/feature" "$TMP/still1.json"
+roh "ohne git, Konfiguration kaputt"   kein-deny "$TMP/cfg"     "$TMP/still2.json"
+ereignis "git status" > "$TMP/still3.json"
+roh "git ohne Alias"                   kein-deny "$TMP/feature" "$TMP/still3.json"
+roh "lange Alias-Liste, Alias auf push" deny     "$TMP/aliase"  "$TMP/alias.json"
+roh "lange Alias-Liste, kein Push"     kein-deny "$TMP/aliase"  "$TMP/still3.json"
+klein "kurzes Kommando, nichts darf wachsen" kein-deny "$TMP/feature" "$TMP/still3.json"
+
+# =============================================================================
 sec "F · Selbstpruefung des Tests"
 # =============================================================================
 # §18a (a): eine leere Fallliste bestuende jede Pruefung.
