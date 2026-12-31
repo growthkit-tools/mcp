@@ -73,8 +73,9 @@ VERSTOSS=0
 melde(){ printf '%s\n' "$1"; VERSTOSS=1; }
 
 # Zaehlt Treffer eines Musters in der Dateiliste, ohne bei 0 zu scheitern.
-zaehle(){ printf '%s\n' "$FILES" | grep -cE "$1" 2>/dev/null || true; }
-nenne(){  printf '%s\n' "$FILES" | grep -E "$1" 2>/dev/null | head -3 | tr '\n' ' ' | sed 's/ $//'; }
+# Zweites Argument (optional): zusaetzliches grep-Flag, heute nur `-i` fuer R4.
+zaehle(){ printf '%s\n' "$FILES" | grep -cE ${2:-} "$1" 2>/dev/null || true; }
+nenne(){  printf '%s\n' "$FILES" | grep -E ${2:-} "$1" 2>/dev/null | head -3 | tr '\n' ' ' | sed 's/ $//'; }
 
 # ── R1' · Golden Master ──────────────────────────────────────────────────────
 # Der Golden Master ist die Stelle, an der eine Schema-Aenderung SICHTBAR wird
@@ -115,7 +116,8 @@ fi
 #   mcp-directory-shim/src/   der zweite Worker (eigenes Deployable)
 #   scripts/                  probe.sh — schreibt den Golden
 #   tests/                    die Suiten
-#   .githooks/, .claude/hooks/  die lokalen Waechter
+#   .githooks/, .claude/hooks/  die lokalen Waechter — seit 30.12.2026 auch
+#                             unter R4, der Beleg allein reicht dort nicht mehr
 #
 # ⚠️ BODY ODER COMMIT-MESSAGE, und das ist die Messung, die den Zuschnitt
 # traegt: §18b sagt woertlich "Der Beleg gehoert in die Commit-Message, nicht
@@ -154,9 +156,30 @@ fi
 # ── R4 · Das Netz aendert nur ein Mensch ─────────────────────────────────────
 # Workflows und der Guard selbst. Ein Guard, der seine eigene Aenderung
 # durchwinken koennte, ist keiner — er koennte sich in einem Lauf abschalten.
-R4_PAT='^\.github/workflows/|^\.github/scripts/guard-merge\.sh$|^tests/guard-merge\.sh$'
-if [ "$(zaehle "$R4_PAT")" -gt 0 ]; then
-  melde "R4: $(nenne "$R4_PAT") geaendert — Workflows und guard-merge selbst merged Chris manuell."
+#
+# ⚠️ SEIT 30.12.2026 GANZ `.github/**` UND DIE AGENT-KONFIGURATION (Audit vom
+# 27.12.2026, A3-1 und A3-2; Vorlage supabase #259). Das sind die Dateien, die
+# ein Coding-Agent beim OEFFNEN des Repos ausfuehrt oder als Anweisung liest:
+# Hooks, Tasks, MCP-Server, CLAUDE.md/AGENTS.md. `.claude/hooks/**` und
+# `.githooks/**` standen vorher nur unter R2 und waren mit dem Wort "falsifi…"
+# im PR gruen. Ein Stichwort ist kein Mensch, deshalb stehen sie jetzt hier.
+#
+# Drei Details am Muster, jedes mit eigenem Testfall:
+#   * `(^|/)`   Agent-Dateien wirken auch in Unterordnern, sobald ein Agent
+#               dort startet. `.github` wirkt nur im Wurzelverzeichnis.
+#   * `(/|$)`   ein Symlink `.gemini` auf einen anderen Ordner erscheint in der
+#               Dateiliste ohne Schraegstrich.
+#   * `-i`      auf einem Dateisystem ohne Gross/klein (Mac) landet
+#               `.Claude/settings.json` in `.claude/`.
+#
+# Dazu `.githooks/**`, `.gitleaks.toml` und `CODEOWNERS`: der Hook laeuft bei
+# jedem lokalen Commit, die Allowlist entscheidet, was der Secret-Scan
+# uebersieht, CODEOWNERS, wer reviewt. Alle drei wirken nur an festen Orten,
+# deshalb am Anfang verankert; GitHub liest CODEOWNERS ausser in `.github/` im
+# Wurzelverzeichnis und in `docs/`.
+R4_PAT='^\.github(/|$)|(^|/)\.(claude|gemini|cursor|vscode)(/|$)|(^|/)(\.mcp\.json|CLAUDE\.md|AGENTS\.md)$|^\.githooks(/|$)|^\.gitleaks\.toml$|^(docs/)?CODEOWNERS$|^tests/guard-merge\.sh$'
+if [ "$(zaehle "$R4_PAT" -i)" -gt 0 ]; then
+  melde "R4: $(nenne "$R4_PAT" -i) geaendert — .github/**, Agent-Konfiguration (.claude, .gemini, .cursor, .vscode, .mcp.json, CLAUDE.md, AGENTS.md), .githooks/**, .gitleaks.toml, CODEOWNERS und der Test von guard-merge merged Chris manuell."
 fi
 
 if [ "$VERSTOSS" -eq 0 ]; then
