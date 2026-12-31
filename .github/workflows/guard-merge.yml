@@ -76,7 +76,7 @@ jobs:
       # `main` weiterlaeuft (gemessen am 30.12.2026 in supabase). Der Preis ist
       # gewollt: eine Aenderung am Guard wirkt erst NACH ihrem Merge, und
       # diesen Merge macht ein Mensch (R4).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
 
