@@ -346,11 +346,24 @@ roh "git-Konfiguration nicht lesbar"   deny "$TMP/cfg" "$TMP/alias.json"
 # keine Datei wachsen; XFSZ ignoriert, damit das Schreiben scheitert statt zu toeten.
 { echo "git push origin main"; fuellung zeilen 108000; } \
   | jq -Rsc '{tool_name:"Bash",tool_input:{command:.}}' > "$TMP/lang.json"
-out=$(trap '' XFSZ; ulimit -f 0; cd "$TMP/feature" && bash "$GUARD" < "$TMP/lang.json" 2>/dev/null); rc=$?
-case "$rc $out" in
-  '0 '*'"permissionDecision":"deny"'*) ok "[vorbefehl] Zerlegen scheitert: deny" ;;
-  *) ko "[vorbefehl] Zerlegen scheitert: erwartet deny, bekam kein-deny (Exit $rc)" ;;
-esac
+klein(){ # klein <name> <deny|kein-deny> <repo-dir> <stdin>
+  local name="$1" want="$2" dir="$3" ein="$4" out rc got=kein-deny
+  out=$(trap '' XFSZ; ulimit -f 0; cd "$dir" && bash "$GUARD" < "$ein" 2>/dev/null); rc=$?
+  case "$out" in *'"permissionDecision":"deny"'*) got=deny ;; esac
+  if [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; then ok "[vorbefehl] $name: $got"
+  else ko "[vorbefehl] $name: erwartet $want, bekam $got (Exit $rc)"; fi
+}
+klein "Zerlegen scheitert"             deny "$TMP/feature" "$TMP/lang.json"
+
+# Dasselbe fuer die Alias-Liste: 200 KB, und `p` zeigt auf push.
+mkrepo "$TMP/aliase" "feature/x"
+{ printf '[alias]\n\tp = push\n\tlang = "'; head -c 200000 /dev/zero | tr '\0' a; printf '"\n'; } >> "$TMP/aliase/.git/config"
+N_ALIAS=$(git -C "$TMP/aliase" config --get-regexp '^alias\.' | wc -c)
+if [ "$N_ALIAS" -ge 200000 ]; then
+  klein "Zerlegen der Alias-Liste scheitert" deny "$TMP/aliase" "$TMP/alias.json"
+else
+  ko "[vorbefehl] Alias-Liste zu kurz ($N_ALIAS Byte), der Fall misst nichts"
+fi
 
 # GEGENRICHTUNG: ein lesbares Event wird deshalb nicht abgelehnt.
 ereignis ""      > "$TMP/still1.json"
@@ -359,6 +372,9 @@ roh "leeres Kommando"                  kein-deny "$TMP/feature" "$TMP/still1.jso
 roh "ohne git, Konfiguration kaputt"   kein-deny "$TMP/cfg"     "$TMP/still2.json"
 ereignis "git status" > "$TMP/still3.json"
 roh "git ohne Alias"                   kein-deny "$TMP/feature" "$TMP/still3.json"
+roh "lange Alias-Liste, Alias auf push" deny     "$TMP/aliase"  "$TMP/alias.json"
+roh "lange Alias-Liste, kein Push"     kein-deny "$TMP/aliase"  "$TMP/still3.json"
+klein "kurzes Kommando, nichts darf wachsen" kein-deny "$TMP/feature" "$TMP/still3.json"
 
 # =============================================================================
 sec "F · Selbstpruefung des Tests"
