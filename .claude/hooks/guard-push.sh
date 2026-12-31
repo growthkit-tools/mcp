@@ -141,7 +141,7 @@ while IFS= read -r z; do
   case "$z" in
     *[Pp][Uu][Ss][Hh]*) z="${z%%[[:space:]]*}"; ALIAS_PUSH="$ALIAS_PUSH ${z#alias.}" ;;
   esac
-done <<EOF
+done <<EOF || deny "guard-push: Die Alias-Liste liess sich nicht zerlegen — Ablehnung (fail-closed)."
 $ALIASE
 EOF
 if [ -n "$ALIAS_PUSH" ]; then
@@ -338,7 +338,7 @@ while IFS= read -r pseg; do
         *) deny "guard-push: Refspec mit ':' im Push-Kommando — die Zielseite wird nicht interpretiert, weil ein Fehlgriff auf main landen koennte. Ablehnung (fail-closed). Ohne Refspec pushen." ;;
       esac ;;
   esac
-done <<EOF
+done <<EOF || deny "guard-push: Die Push-Segmente liessen sich nicht zerlegen — Ablehnung (fail-closed)."
 $PUSH_SEGS
 EOF
 
