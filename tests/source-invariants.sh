@@ -314,6 +314,11 @@ fi
 # Vorlage: supabase tests/source-invariants.sh, Abschnitt N. Kommentarzeilen
 # fallen raus, damit der Warntext in guard-merge.yml (der `head.sha` woertlich
 # nennt) keinen Fehlalarm ausloest.
+#
+# ⚠️ DER TITEL IST DER ALTE STAND. Seit 30.12.2026 ist genau EIN ref erlaubt,
+# und zwar `refs/heads/main`, nicht mehr `base.sha`. `base.sha` stammt
+# aus dem Ereignis und bleibt stehen, wenn `main` weiterlaeuft; gemessen am
+# 30.12. in supabase.
 PRT_DIR="$REPO_ROOT/.github/workflows"
 prt_yaml(){ grep -vE '^[[:space:]]*#' "$1"; }
 
@@ -337,21 +342,22 @@ else
       HAT=$(prt_yaml "$f" | grep -cE '^[[:space:]]*pull_request_target:' || true)
       [ "${HAT:-0}" -gt 0 ] || continue
       PRT_BETROFFEN="$PRT_BETROFFEN $(basename "$f")"
-      # Zwei Bedingungen, beide muessen halten: ein base.sha-ref MUSS da sein,
-      # und ein head.sha-/merge-ref darf NICHT da sein. Eine Datei koennte
-      # beide tragen.
-      REF_OK=$(prt_yaml "$f" | grep -cE '^[[:space:]]*ref:.*base\.sha' || true)
-      REF_BOESE=$(prt_yaml "$f" | grep -cE '^[[:space:]]*ref:.*(head\.sha|refs/pull)' || true)
-      if [ "${REF_OK:-0}" -eq 0 ] || [ "${REF_BOESE:-0}" -gt 0 ]; then
+      # Zwei Bedingungen, beide muessen halten: JEDER Checkout traegt den
+      # erlaubten ref, und kein anderer ref steht daneben. Gezaehlt wird die
+      # Erlaubnis, nicht eine Liste verbotener Schreibweisen.
+      CO_ALLE=$(prt_yaml "$f" | grep -cE 'uses:[[:space:]]*["'"'"']?actions/checkout@' || true)
+      REF_ALLE=$(prt_yaml "$f" | grep -cE '^[[:space:]]*ref:' || true)
+      REF_OK=$(prt_yaml "$f" | grep -cE '^[[:space:]]*ref:[[:space:]]*refs/heads/main[[:space:]]*(#.*)?$' || true)
+      if [ "${CO_ALLE:-0}" -eq 0 ] || [ "${REF_OK:-0}" -ne "${CO_ALLE:-0}" ] || [ "${REF_ALLE:-0}" -ne "${REF_OK:-0}" ]; then
         PRT_UNSICHER="$PRT_UNSICHER $(basename "$f")"
       fi
     done
     if [ -z "$PRT_BETROFFEN" ]; then
       ko "pull_request_target: kein Workflow gefunden, obwohl die Kalibrierung einen kennt — die Schleife misst etwas anderes"
     elif [ -n "$PRT_UNSICHER" ]; then
-      ko "pull_request_target OHNE base.sha-Checkout (oder mit head.sha/merge-ref):$PRT_UNSICHER — im privilegierten Kontext waere das RCE mit dem Repo-Token"
+      ko "pull_request_target mit einem Checkout, der nicht genau refs/heads/main ist:$PRT_UNSICHER"
     else
-      ok "pull_request_target: alle betroffenen Workflows checken base.sha aus ($(printf '%s' "$PRT_BETROFFEN" | wc -w | tr -d ' ') geprueft)"
+      ok "pull_request_target: alle betroffenen Workflows checken refs/heads/main aus ($(printf '%s' "$PRT_BETROFFEN" | wc -w | tr -d ' ') geprueft)"
     fi
   fi
 fi
