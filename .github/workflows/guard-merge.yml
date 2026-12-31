@@ -92,12 +92,20 @@ jobs:
 
           # ⚠️ FAIL-CLOSED. Ein fehlgeschlagener Abruf liefert eine leere Liste,
           # und eine leere Liste besteht JEDE Regel lautlos (AGENTS.md §18a a).
-          if ! FILES=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename'); then
+          #
+          # ⚠️ BEIDE PFADE EINER UMBENENNUNG (Audit 27.12.2026, A3-5). Die API
+          # meldet eine umbenannte Datei einmal: `filename` ist der neue Pfad,
+          # der alte steht in `previous_filename`. Ohne ihn liesse sich eine
+          # geschuetzte Datei unbemerkt aus ihrem Ordner hinausverschieben.
+          # Eine ZEILE je Datei (neu, Tab, alt), damit unten Dateien gezaehlt
+          # werden und nicht Pfade.
+          if ! ZEILEN=$(gh api "repos/$REPO/pulls/$PR/files" --paginate \
+              --jq '.[] | [.filename, (.previous_filename // "")] | @tsv'); then
             echo "::error::Dateiliste konnte nicht abgerufen werden — guard-merge urteilt nicht auf Verdacht (fail-closed)."
             exit 1
           fi
 
-          N=$(printf '%s\n' "$FILES" | grep -c . || true)
+          N=$(printf '%s\n' "$ZEILEN" | grep -c . || true)
           echo "── Dateien: abgerufen $N · PR meldet ${ERWARTET:-<unbekannt>}"
 
           if [ "$N" -eq 0 ]; then
@@ -112,7 +120,8 @@ jobs:
             exit 1
           fi
 
-          printf '%s\n' "$FILES" > /tmp/guard-merge-files.txt
+          # Ab hier Pfade statt Dateien: neuer und alter Name je in eine Zeile.
+          printf '%s\n' "$ZEILEN" | tr '\t' '\n' | grep . > /tmp/guard-merge-files.txt
 
       - name: Commit-Messages holen
         env:
@@ -152,6 +161,12 @@ jobs:
           BODY: ${{ github.event.pull_request.body }}
         shell: bash
         run: |
+          # ⚠️ `set +e` IST TRAGEND (Uebernahme von supabase #214). GitHub startet
+          # `shell: bash` mit `-e`, und `set -uo pipefail` hebt das nicht auf. Ohne
+          # diese Zeile bricht der Step an `OUT=$(bash "$GUARD" …)` ab, sobald eine
+          # Regel verletzt ist: der Check ist rot, aber weder die Regel noch die
+          # `::error::`-Zeile steht im Log.
+          set +e
           set -uo pipefail
 
           GUARD=.github/scripts/guard-merge.sh
@@ -167,7 +182,8 @@ jobs:
             '{files: [inputs], body: $body, commits: $c[0]}' < /tmp/guard-merge-files.txt \
             > /tmp/guard-merge-event.json
 
-          # Kein `set -e` hier: der Exit-Code des Guards IST das Ergebnis.
+          # Der Exit-Code des Guards IST das Ergebnis und wird unten ausgewertet —
+          # moeglich nur durch das `set +e` oben.
           OUT=$(bash "$GUARD" < /tmp/guard-merge-event.json 2>&1); RC=$?
           printf '%s\n' "$OUT"
 
