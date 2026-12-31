@@ -226,5 +226,115 @@ else
   ko "Nicht alle Ausgaenge beobachtet — ein Guard, der immer dasselbe sagt, waere ununterscheidbar"
 fi
 
+# =============================================================================
+sec "U · Umbenennungen: der alte Pfad zaehlt mit"
+# =============================================================================
+# Audit 27.12.2026, A3-5; Vorlage supabase #260. Die GitHub-API meldet eine
+# umbenannte Datei EINMAL: `filename` ist der neue Pfad, der alte steht in
+# `previous_filename`. Wer nur `filename` liest, sieht bei
+# `.github/workflows/ci.yml -> docs/ci.yml` eine Aenderung unter `docs/`. Der
+# geschuetzte Pfad ist danach leer, und keine Regel hat es bemerkt.
+#
+# Gefahren werden die DREI Steps des Workflows hintereinander, mit einem
+# nachgestellten `gh`. Es wendet das --jq-Programm des Steps auf eine Antwort im
+# Format der API an; geprueft wird also die echte Abfrage, nicht ihr Text.
+# Einzige Aenderung am Step-Code: `/tmp/guard-merge-` zeigt in das eigene
+# Verzeichnis, damit zwei gleichzeitige Laeufe sich nicht ueberschreiben.
+WF="$REPO_ROOT/.github/workflows/guard-merge.yml"
+UDIR=$(mktemp -d)
+step_code(){ # step_code <step-name>  — run-Block eines Steps, ohne Einrueckung
+  awk -v name="      - name: $1" '
+    $0 == name { s = 1; next }
+    s && /^        run: \|$/ { r = 1; next }
+    s && /^      - / { exit }
+    r { sub(/^          /, ""); print }
+  ' "$WF" | sed "s#/tmp/guard-merge-#$UDIR/guard-merge-#g"
+}
+U_DATEIEN=$(step_code "Dateiliste holen")
+U_COMMITS=$(step_code "Commit-Messages holen")
+U_FAHREN=$(step_code "Guard fahren")
+U_ND=$(grep -c . <<<"$U_DATEIEN" || true)
+U_NC=$(grep -c . <<<"$U_COMMITS" || true)
+U_NF=$(grep -c . <<<"$U_FAHREN" || true)
+if [ "${U_ND:-0}" -lt 10 ] || [ "${U_NC:-0}" -lt 10 ] || [ "${U_NF:-0}" -lt 10 ]; then
+  ko "U0 · Step-Code nicht gefunden (Dateien: ${U_ND:-0}, Commits: ${U_NC:-0}, Guard: ${U_NF:-0} Zeilen) — alles Weitere liefe leer-wahr (§18a a)"
+else
+  ok "U0 · drei Steps extrahiert ($U_ND, $U_NC und $U_NF Zeilen)"
+  mkdir -p "$UDIR/bin" "$UDIR/.github/scripts"
+  cp "$GUARD" "$UDIR/.github/scripts/guard-merge.sh"
+  printf '%s\n' "$U_DATEIEN" > "$UDIR/dateien.sh"
+  printf '%s\n' "$U_COMMITS" > "$UDIR/commits.sh"
+  printf '%s\n' "$U_FAHREN"  > "$UDIR/fahren.sh"
+  cat > "$UDIR/bin/gh" <<'GH'
+#!/usr/bin/env bash
+# Nachgestelltes gh: `gh api <url> --paginate --jq <programm>`
+case "${2:-}" in
+  */files)   [ "${GH_KAPUTT:-0}" = 1 ] && exit 1; ANTWORT="$GH_DIR/files.json" ;;
+  */commits) ANTWORT="$GH_DIR/commits.json" ;;
+  *) exit 9 ;;
+esac
+while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && { exec jq -r "$2" "$ANTWORT"; }; shift; done
+exit 9
+GH
+  chmod +x "$UDIR/bin/gh"
+  printf '%s' '[{"commit":{"message":"fix: Fixture\n\nFalsifikation: keine."}}]' > "$UDIR/commits.json"
+
+  # u_lauf <changed_files> <api-antwort-json>  → U_OUT, U_RC
+  u_lauf(){
+    printf '%s' "$2" > "$UDIR/files.json"
+    rm -f "$UDIR/guard-merge-files.txt" "$UDIR/guard-merge-commits.json" "$UDIR/guard-merge-event.json"
+    U_OUT=$(cd "$UDIR" && export PATH="$UDIR/bin:$PATH" GH_DIR="$UDIR" REPO=x/y PR=1 && \
+      ERWARTET="$1" bash --noprofile --norc -e -o pipefail dateien.sh 2>&1 && \
+      ERWARTET=1    bash --noprofile --norc -e -o pipefail commits.sh 2>&1 && \
+      BODY="Fixture." bash --noprofile --norc -e -o pipefail fahren.sh 2>&1); U_RC=$?
+  }
+  # u_pruefe <name> <exit> <muster>
+  u_pruefe(){
+    local t; t=$(grep -cE "$3" <<<"$U_OUT" || true)
+    if [ "$U_RC" -eq "$2" ] && [ "${t:-0}" -gt 0 ]; then ok "$1"
+    else ko "$1 — Exit $U_RC statt $2, oder '$3' fehlt: $(tail -1 <<<"$U_OUT")"; fi
+  }
+  # u_ren <neu> <alt>
+  u_ren(){ jq -nc --arg n "$1" --arg a "$2" '[{filename:$n,status:"renamed",previous_filename:$a}]'; }
+
+  u_lauf 1 "$(u_ren docs/ci.yml .github/workflows/ci.yml)"
+  u_pruefe "U1 · Workflow aus .github/ hinaus umbenannt: R4 nennt den ALTEN Pfad" 1 '^R4: \.github/workflows/ci\.yml'
+  u_lauf 1 "$(u_ren docs/alt.json tests/golden/tools.json)"
+  u_pruefe "U2 · Golden Master hinaus umbenannt: R1' nennt den ALTEN Pfad" 1 "^R1': tests/golden/tools\.json"
+  u_lauf 1 "$(u_ren .github/workflows/neu.yml docs/alt.yml)"
+  u_pruefe "U3 · Umbenennung HINEIN bleibt rot (neuer Pfad)" 1 '^R4: \.github/workflows/neu\.yml'
+
+  # GEGENPROBE: eine harmlose Umbenennung bleibt gruen, und die Mengenpruefung
+  # zaehlt DATEIEN, nicht Pfade (eine Datei, zwei Pfade, changed_files = 1).
+  u_lauf 1 "$(u_ren docs/neu.md docs/alt.md)"
+  u_pruefe "U4 · Gegenprobe: harmlose Umbenennung ist gruen" 0 'guard-merge gruen'
+
+  # Und umgekehrt: zwei Pfade duerfen eine FEHLENDE zweite Datei nicht decken.
+  u_lauf 2 "$(u_ren docs/neu.md docs/alt.md)"
+  u_pruefe "U5 · eine Umbenennung verdeckt keine abgeschnittene Liste" 1 'unvollstaendige Liste'
+
+  export GH_KAPUTT=1
+  u_lauf 1 '[]'
+  unset GH_KAPUTT
+  # Der Abruf-Step selbst muss abbrechen: stuende danach noch etwas vom naechsten
+  # Step in der Ausgabe, kaeme das Rot nur zufaellig von einer fehlenden Datei.
+  if grep -q 'Commits: abgerufen' <<<"$U_OUT"; then
+    ko "U6 · nach fehlgeschlagenem Abruf lief der naechste Step weiter"
+  else
+    u_pruefe "U6 · fehlgeschlagener Abruf bleibt rot" 1 'konnte nicht abgerufen werden'
+  fi
+
+  # Dateien OHNE previous_filename sind der Normalfall und duerfen keine
+  # Leerzeile in die Pfadliste tragen: sie waere ein "Pfad" ohne Namen.
+  u_lauf 2 '[{"filename":"docs/a.md","status":"modified"},{"filename":"docs/b.md","status":"added"}]'
+  U_PFADE=$(cat "$UDIR/guard-merge-files.txt" 2>/dev/null)
+  if [ "$U_RC" -eq 0 ] && [ "$U_PFADE" = $'docs/a.md\ndocs/b.md' ]; then
+    ok "U7 · ohne Umbenennung stehen genau die neuen Pfade in der Liste"
+  else
+    ko "U7 · Pfadliste ohne Umbenennung falsch (Exit $U_RC): $(tr '\n' '|' <<<"$U_PFADE")"
+  fi
+fi
+rm -rf "$UDIR"
+
 printf '\n\033[1mErgebnis: %d grün, %d rot\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
