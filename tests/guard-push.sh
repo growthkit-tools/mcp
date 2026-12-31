@@ -13,9 +13,15 @@
 # es niemandem auf. Genau die Richtung war ungeschuetzt.
 #
 # SCHNITTSTELLE. Der Guard ist ein Filter, kein Kommando: Hook-Event als JSON auf
-# stdin (gelesen wird nur .tool_input.command), Entscheidung als JSON auf stdout
-# (hookSpecificOutput.permissionDecision), Exit-Code immer 0. Aufgerufen wird er
+# stdin (gelesen wird nur .tool_input.command), Exit-Code immer 0. Zwei
+# Ausgaenge: eine Ablehnung als JSON auf stdout
+# (hookSpecificOutput.permissionDecision = deny) oder NICHTS. Aufgerufen wird er
 # hier als normaler Prozess mit einer Pipe — das triggert keinen Hook.
+#
+# ⚠️ `still` STATT `allow` (Audit 27.12.2026, A2-1). Ein `allow` vom Hook heisst
+# nicht "der Guard hat nichts dagegen", sondern "ausfuehren ohne Rueckfrage". Bis
+# zum 29.12.2026 gab der Guard damit fast jeden Bash-Befehl frei, auch
+# `curl https://example.invalid`.
 #
 # WARUM DIE FAELLE IN DIESER DATEI STEHEN und nicht in der Kommandozeile: laeuft
 # der Test unter Claude Code, inspiziert der LEBENDE Guard den Aufrufbefehl. Ein
@@ -84,21 +90,34 @@ done
 [ -x "$NOJQ/bash" ] || { echo "bash nicht verlinkbar — der jq-Fall waere nicht aussagekraeftig" >&2; exit 2; }
 
 COVERED=""
-# check <label> <repo-dir> <erwartet: allow|deny> <kommando> [pathoverride]
+# check <label> <repo-dir> <erwartet: still|deny> <kommando> [pathoverride]
 check(){
   local label="$1" dir="$2" want="$3" cmd="$4" pathov="${5:-}"
   COVERED="$COVERED $label"
 
-  local payload out got
+  local payload out got rc
   payload=$(printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$(printf '%s' "$cmd" | jq -Rs .)")
 
   if [ -n "$pathov" ]; then
-    out=$(cd "$dir" && printf '%s' "$payload" | env -i PATH="$pathov" HOME="$HOME" bash "$GUARD" 2>/dev/null)
+    out=$(cd "$dir" && printf '%s' "$payload" | env -i PATH="$pathov" HOME="$HOME" bash "$GUARD" 2>/dev/null); rc=$?
   else
-    out=$(cd "$dir" && printf '%s' "$payload" | bash "$GUARD" 2>/dev/null)
+    out=$(cd "$dir" && printf '%s' "$payload" | bash "$GUARD" 2>/dev/null); rc=$?
   fi
 
-  # §18a (f): eine kaputte oder leere Ausgabe darf NICHT als "falsche Erwartung"
+  # ⚠️ DER EXIT-CODE TRENNT "still" VON "abgestuerzt". Beide liefern eine leere
+  # Ausgabe; ohne diese Zeile bestuende ein Guard mit Syntaxfehler jeden
+  # still-Fall (§18a a).
+  if [ "$rc" -ne 0 ]; then
+    ko "[$label] Guard endet mit Exit $rc statt 0 — $cmd"
+    return
+  fi
+  if [ -z "$out" ]; then
+    if [ "$want" = still ]; then ok "[$label] still — $cmd"
+    else ko "[$label] erwartet $want, Guard blieb still — $cmd"; fi
+    return
+  fi
+
+  # §18a (f): eine kaputte Ausgabe darf NICHT als "falsche Erwartung"
   # durchgehen. Sie bekommt einen eigenen roten Ausgang, sonst vergliche man
   # Leerstring gegen Erwartung und die Meldung zeigte in die falsche Richtung.
   if ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
@@ -119,15 +138,17 @@ check(){
 }
 
 # =============================================================================
-sec "A · Freigaben"
+sec "A · Keine Meinung — leere Ausgabe, Exit 0"
 # =============================================================================
-check no-git        "$TMP/feature" allow "ls -la"
-check no-push       "$TMP/feature" allow "git status --short"
-check no-push       "$TMP/feature" allow "cd /somewhere/else && git status"
-check no-push       "$TMP/feature" allow 'git commit -m "Text ueber $() und Backticks"'
-check feature-push  "$TMP/feature" allow "git push"
-check feature-push  "$TMP/feature" allow "git push origin feature/x"
-check feature-push  "$TMP/feature" allow "git push -u origin feature/x"
+check no-git        "$TMP/feature" still "ls -la"
+# Der Beleg aus dem Audit: ein Netzaufruf, zu dem der Guard nichts zu sagen hat.
+check no-git        "$TMP/feature" still "curl https://example.invalid"
+check no-push       "$TMP/feature" still "git status --short"
+check no-push       "$TMP/feature" still "cd /somewhere/else && git status"
+check no-push       "$TMP/feature" still 'git commit -m "Text ueber $() und Backticks"'
+check feature-push  "$TMP/feature" still "git push"
+check feature-push  "$TMP/feature" still "git push origin feature/x"
+check feature-push  "$TMP/feature" still "git push -u origin feature/x"
 
 # =============================================================================
 sec "B · Ablehnungen — Ziel explizit genannt"
@@ -164,11 +185,11 @@ sec "C2 · Verengung 24.08. — Kommandostruktur statt Kommandotext"
 
 # `push` als Fliesstext in einer Commit-Message. Frueher am Refspec-`:`-Zweig
 # gescheitert, weil "feat:" einen Doppelpunkt enthaelt.
-check text-not-cmd "$TMP/feature" allow 'git commit -m "feat: push notification handler"'
-check text-not-cmd "$TMP/feature" allow 'git commit -m "docs: erklaert warum git push abgelehnt wird"'
+check text-not-cmd "$TMP/feature" still 'git commit -m "feat: push notification handler"'
+check text-not-cmd "$TMP/feature" still 'git commit -m "docs: erklaert warum git push abgelehnt wird"'
 
 # Substitution IN einer Commit-Message ist ein Wert, kein ausgefuehrtes Kommando.
-check text-not-cmd "$TMP/feature" allow 'git commit -m "fix: $(date) und push"'
+check text-not-cmd "$TMP/feature" still 'git commit -m "fix: $(date) und push"'
 
 # Heredoc: der Rumpf ist Text, der wie ein Kommando aussieht.
 #
@@ -178,7 +199,7 @@ check text-not-cmd "$TMP/feature" allow 'git commit -m "fix: $(date) und push"'
 # Er besteht, weil das Fixture auf einem Feature-Branch steht und der Rumpf
 # keinen geschuetzten Branch nennt. Auf `main` oder mit `origin main` im Rumpf
 # wird weiterhin abgelehnt — siehe den Gegenfall in C3.
-check heredoc-body "$TMP/feature" allow 'cat > x.sh <<EOF
+check heredoc-body "$TMP/feature" still 'cat > x.sh <<EOF
 git push origin lovable
 EOF'
 
@@ -186,9 +207,9 @@ EOF'
 # Das ist der Fall, den "push muss Subkommando sein" allein NICHT loest: hier IST
 # push das Subkommando. Erst die Segment-Isolierung macht `origin/main` in der
 # Checkout-Basis unsichtbar.
-check segment-isolation "$TMP/feature" allow 'git checkout -b tmp/x origin/main && git push origin tmp/x'
-check segment-isolation "$TMP/feature" allow 'git fetch origin main && git push origin feature/x'
-check segment-isolation "$TMP/feature" allow 'git log origin/main..HEAD && git push'
+check segment-isolation "$TMP/feature" still 'git checkout -b tmp/x origin/main && git push origin tmp/x'
+check segment-isolation "$TMP/feature" still 'git fetch origin main && git push origin feature/x'
+check segment-isolation "$TMP/feature" still 'git log origin/main..HEAD && git push'
 
 # =============================================================================
 sec "C3 · Was die Verengung NICHT mitnehmen darf"
@@ -281,10 +302,10 @@ fi
 
 # Ein Guard, der IMMER dasselbe sagt, bestuende eine getrimmte Liste. Beide
 # Ausgaenge muessen im selben Lauf vorgekommen sein.
-SAW_ALLOW=0; SAW_DENY=0
-case " $COVERED " in *" feature-push "*) SAW_ALLOW=1 ;; esac
+SAW_STILL=0; SAW_DENY=0
+case " $COVERED " in *" feature-push "*) SAW_STILL=1 ;; esac
 case " $COVERED " in *" protected-named "*) SAW_DENY=1 ;; esac
-if [ "$SAW_ALLOW" -eq 1 ] && [ "$SAW_DENY" -eq 1 ]; then
+if [ "$SAW_STILL" -eq 1 ] && [ "$SAW_DENY" -eq 1 ]; then
   ok "Beide Ausgaenge im selben Lauf beobachtet"
 else
   ko "Nur ein Ausgang beobachtet — ein Guard, der immer dasselbe sagt, waere ununterscheidbar"

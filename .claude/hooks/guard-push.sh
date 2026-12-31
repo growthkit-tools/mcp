@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # GrowthKit MCP — PreToolUse-Guard: kein Push auf main (AGENTS.md §3)
 #
-# Liest das Hook-Event als JSON auf stdin, gibt eine Entscheidung als JSON auf
-# stdout aus (hookSpecificOutput.permissionDecision).
+# Liest das Hook-Event als JSON auf stdin. Zwei Ausgaenge, beide mit Exit 0:
+#   Ablehnung      JSON auf stdout (hookSpecificOutput.permissionDecision = deny)
+#   keine Meinung  keine Ausgabe; ueber das Kommando entscheiden dann die
+#                  normalen Berechtigungsregeln
 #
 #   echo '{"tool_name":"Bash","tool_input":{"command":"git push"}}' | .claude/hooks/guard-push.sh
 #
 # ─────────────────────────────────────────────────────────────────────────────
 # FAIL-CLOSED, und das ist der ganze Entwurf.
 #
-# Der Hook erlaubt NUR, was er POSITIV als "Ziel ist nicht main" verifizieren
-# kann. Alles andere wird abgelehnt — auch Exotisches, das er nicht sicher
+# Der Hook laesst einen Push NUR durch, wenn er POSITIV "Ziel ist nicht main"
+# verifizieren kann. Alles andere wird abgelehnt — auch Exotisches, das er nicht sicher
 # einordnet. Die Fehlerrichtung ist damit "Chris drueckt den Push von Hand", wie
 # vor dieser Aenderung. Die andere Richtung waere "Push landet auf main".
 #
@@ -32,7 +34,12 @@ set -uo pipefail
 
 PROTECTED='main master'
 
-allow(){ printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\n'; exit 0; }
+# ⚠️ DER GUARD GIBT NIE ETWAS FREI (Audit 27.12.2026, A2-1). Hier stand bis zum
+# 30.12.2026 `allow()` mit permissionDecision "allow". Das heisst fuer Claude Code
+# nicht "kein Einwand", sondern "ausfuehren ohne Rueckfrage", und weil der Hook
+# auf JEDEM Bash-Aufruf laeuft, galt es fuer fast jedes Kommando, auch fuer
+# `curl <irgendwohin>`. Ohne Ausgabe und mit Exit 0 hat der Hook keine Meinung.
+keine_meinung(){ exit 0; }
 
 # deny() escapt OHNE jq. Die erste Fassung benutzte `jq -Rs .` — und damit hing
 # ausgerechnet der Zweig, der ein fehlendes jq melden soll, an jq: ohne jq wurde
@@ -59,8 +66,8 @@ EVENT=$(cat)
 CMD=$(printf '%s' "$EVENT" | jq -r '.tool_input.command // ""' 2>/dev/null)
 
 # Schneller Pfad: ohne `git` im Kommando ist es kein Push. Das ist die EINZIGE
-# Stelle, an der ohne Ansehen des Ziels erlaubt wird.
-printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])git([^[:alnum:]_-]|$)' || allow
+# Stelle, an der ohne Ansehen des Ziels durchgelassen wird.
+printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])git([^[:alnum:]_-]|$)' || keine_meinung
 
 # --- Ab hier ist git im Spiel. Alles Undurchschaubare wird abgelehnt. --------
 
@@ -124,7 +131,7 @@ fi
 
 # Kein `push` im Kommando -> es ist ein anderer git-Befehl.
 # Bleibt als schneller Vorfilter: die Zerlegung unten kostet mehr als ein grep.
-printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])push([^[:alnum:]_-]|$)' || allow
+printf '%s' "$CMD" | grep -qE '(^|[^[:alnum:]_-])push([^[:alnum:]_-]|$)' || keine_meinung
 
 # ═════════════════════════════════════════════════════════════════════════════
 # VERENGUNG (24.08.2026) — Kommandostruktur statt Kommandotext.
@@ -239,7 +246,7 @@ EOF
 
 # Das Wort `push` kommt vor, aber in keinem Segment als Subkommando: es ist
 # Fliesstext — eine Commit-Message, ein Kommentar, ein Dateiname. Kein Push.
-[ -n "$PUSH_SEGS" ] || allow
+[ -n "$PUSH_SEGS" ] || keine_meinung
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Indirektion irgendwo im Kommando — jetzt, wo feststeht, dass ueberhaupt ein
@@ -327,4 +334,4 @@ done
 # Positiv verifiziert: git push, kein --all/--mirror, kein geschuetztes Ziel
 # genannt, keine Refspec, kein cd, keine Indirektion, aktueller Branch ist ein
 # Feature-Branch. Das Ziel kann damit nur dieser Feature-Branch sein.
-allow
+keine_meinung
